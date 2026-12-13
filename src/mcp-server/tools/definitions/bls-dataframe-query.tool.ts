@@ -13,16 +13,35 @@ import { escapeMarkdownInline, markdown } from '@cyanheads/mcp-ts-core/utils';
 import { getCanvasBridge } from '@/services/canvas-bridge/canvas-bridge.js';
 
 /**
- * One GFM table cell that reads back as `text`. Text that escaping leaves
- * unchanged stays plain; anything else becomes a code span, whose content a
- * reader copies without escapes. GFM ends a cell at an unescaped `|` even
- * inside a code span, so each pipe in the span is written `\|`. A table row is
- * one line, so text holding a line break renders as its JSON string.
+ * One line of inline Markdown that reads back as `text`. Text that escaping
+ * leaves unchanged stays plain; anything else becomes a code span, whose
+ * content a reader copies without escapes. Text holding a line break renders
+ * as its JSON string, so the value stays on one line.
  */
-function tableCell(text: string): string {
+function inlineText(text: string): string {
   const oneLine = /[\r\n]/.test(text) ? JSON.stringify(text) : text;
   if (escapeMarkdownInline(oneLine) === oneLine) return oneLine;
-  return markdown().inlineCode(oneLine).build().replaceAll('|', '\\|');
+  return markdown().inlineCode(oneLine).build();
+}
+
+/**
+ * One GFM table cell that reads back as `text`. GFM ends a cell at an
+ * unescaped `|` even inside a code span, so each pipe is written `\|`; plain
+ * text never holds one, since escaping changes it.
+ */
+function tableCell(text: string): string {
+  return inlineText(text).replaceAll('|', '\\|');
+}
+
+/**
+ * One row value for `content[]`: empty for null, `render` applied to a string
+ * or an object's JSON, and any other value (a number, a boolean) as is.
+ */
+function renderValue(value: unknown, render: (text: string) => string): string {
+  if (value == null) return '';
+  if (typeof value === 'string') return render(value);
+  if (typeof value === 'object') return render(JSON.stringify(value));
+  return String(value);
 }
 
 export const blsDataframeQueryTool = tool('bls_dataframe_query', {
@@ -206,15 +225,24 @@ export const blsDataframeQueryTool = tool('bls_dataframe_query', {
     const header = `| ${result.columns.map(tableCell).join(' | ')} |`;
     const sep = `| ${result.columns.map(() => '---').join(' | ')} |`;
     lines.push(header, sep);
-    for (const row of result.rows) {
-      const cells = result.columns.map((c) => {
-        const v = row[c];
-        if (v == null) return '';
-        if (typeof v === 'string') return tableCell(v);
-        if (typeof v === 'object') return tableCell(JSON.stringify(v));
-        return String(v);
-      });
+    /**
+     * A row entry `columns` does not name has no table column, so it is listed
+     * beneath the table; structuredContent carries it, and content[] must too.
+     */
+    const columnNames = new Set(result.columns);
+    const unnamed: string[] = [];
+    for (const [index, row] of result.rows.entries()) {
+      const cells = result.columns.map((c) => renderValue(row[c], tableCell));
       lines.push(`| ${cells.join(' | ')} |`);
+      for (const [key, value] of Object.entries(row)) {
+        if (columnNames.has(key)) continue;
+        unnamed.push(
+          `- Row ${index + 1}, ${markdown().inlineCode(key).build()}: ${renderValue(value, inlineText)}`,
+        );
+      }
+    }
+    if (unnamed.length > 0) {
+      lines.push('', 'Row entries outside `columns`:', ...unnamed);
     }
     return [{ type: 'text', text: lines.join('\n') }];
   },

@@ -4,9 +4,11 @@
  */
 
 import { validationError } from '@cyanheads/mcp-ts-core/errors';
+import { validateDefinitions } from '@cyanheads/mcp-ts-core/linter';
 import { createMockContext, getEnrichment, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { blsDataframeQueryTool } from '@/mcp-server/tools/definitions/bls-dataframe-query.tool.js';
+import { readBack } from '../fixtures/markdown-read-back.js';
 
 const mockQuery = vi.fn();
 let canvasBridgeEnabled = false;
@@ -279,6 +281,68 @@ describe('blsDataframeQueryTool', () => {
     expect(text).toContain('series_id');
     expect(text).toContain('4.1');
     expect(text).toContain('LNS14000000');
+  });
+
+  it('pins the full table for rows whose keys are the columns', () => {
+    const blocks = blsDataframeQueryTool.format!({
+      columns: ['series_id', 'value', 'note', 'payload', 'label'],
+      row_count: 3,
+      rows: [
+        {
+          series_id: 'LNS14000000',
+          value: 4.1,
+          note: null,
+          payload: { a: 1 },
+          label: 'line\nbreak',
+        },
+        { series_id: 'CES0000000001', value: 159000, note: 'a|b', payload: null, label: 'x*y' },
+      ],
+    });
+    expect((blocks[0] as { text: string }).text).toBe(
+      [
+        '**3 rows** (showing 2 of 3)',
+        '',
+        '| series_id | value | note | payload | label |',
+        '| --- | --- | --- | --- | --- |',
+        '| LNS14000000 | 4.1 |  | {"a":1} | "line\\nbreak" |',
+        '| CES0000000001 | 159000 | `a\\|b` |  | `x*y` |',
+      ].join('\n'),
+    );
+  });
+
+  it('passes format-parity: every rows value reaches content[]', () => {
+    const report = validateDefinitions({ tools: [blsDataframeQueryTool] });
+    expect(report.errors.filter((diagnostic) => diagnostic.rule === 'format-parity')).toEqual([]);
+  });
+
+  it('renders a row entry that columns does not name beneath the table, on both surfaces', async () => {
+    canvasBridgeEnabled = true;
+    mockQuery.mockResolvedValue({
+      result: {
+        columns: ['series_id'],
+        rowCount: 2,
+        rows: [{ series_id: 'A', extra: 'v|1', count: 3 }, { series_id: 'B' }],
+      },
+      meta: undefined,
+    });
+
+    const result = await runToolContract(blsDataframeQueryTool, {
+      sql: 'SELECT series_id FROM df_AAAAA',
+    });
+
+    expect(result.structuredContent).toMatchObject({
+      columns: ['series_id'],
+      rows: [{ series_id: 'A', extra: 'v|1', count: 3 }, { series_id: 'B' }],
+    });
+    const text = result.content
+      .filter((block) => block.type === 'text')
+      .map((block) => block.text)
+      .join('\n');
+    expect(text).toContain('| series_id |\n| --- |\n| A |\n| B |\n');
+    expect(text).toContain('- Row 1, `extra`: `v|1`\n- Row 1, `count`: 3');
+    expect(text).not.toContain('Row 2');
+    const entries = readBack(text).filter((block) => block.text.startsWith('Row 1'));
+    expect(entries.map((block) => block.text)).toEqual(['Row 1, extra: v|1', 'Row 1, count: 3']);
   });
 
   it('formats empty result set', () => {
