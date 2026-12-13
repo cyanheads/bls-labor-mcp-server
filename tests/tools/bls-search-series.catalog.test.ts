@@ -27,6 +27,7 @@ import {
   shutdownBlsCatalogService,
 } from '@/services/bls-catalog/bls-catalog-service.js';
 import type { CatalogSeries } from '@/services/bls-catalog/types.js';
+import { quotedText } from '../fixtures/markdown-read-back.js';
 import { OE_TABLE_FILES } from '../services/bls-catalog/oews-fixtures.js';
 
 /** `initBlsCatalogService` takes the core handles positionally and reads neither. */
@@ -1207,5 +1208,227 @@ describe('bls_search_series — OEWS SeriesIDs composed from the OE code tables 
     const indexed = await call({ query: 'all items', survey: 'CU' });
     expect(indexed.structured.series.every((s) => s.composed === undefined)).toBe(true);
     expect(indexed.text).not.toContain('composed');
+  });
+});
+
+describe('bls_search_series — an area no series can match (#141)', () => {
+  const la = (seriesId: string, areaName: string): CatalogSeries => ({
+    seriesId,
+    title: `Unemployment Rate: ${areaName} (U)`,
+    surveyAbbr: 'LA',
+    seasonal: false,
+    areaName,
+  });
+  const other = (seriesId: string, surveyAbbr: string, areaName: string): CatalogSeries => ({
+    seriesId,
+    title: `Total nonfarm employment in ${areaName}`,
+    surveyAbbr,
+    seasonal: false,
+    areaName,
+  });
+  /** Decoded area names from the 2026 LABSTAT files, with the survey that carries each. */
+  const rows: CatalogSeries[] = [
+    la('LAUCT391500000000003', 'Cincinnati city, OH'),
+    la('LAUMT391714000000003', 'Cincinnati, OH-KY-IN Metropolitan Statistical Area'),
+    // Nine words: the most any name here holds.
+    la('LAUMT211714000000003', 'Cincinnati, OH-KY-IN Metropolitan Statistical Area, KY part'),
+    la('LAUCA391780000000003', 'Cincinnati-Wilmington, OH-KY-IN Combined Statistical Area'),
+    la('LAUCT536300000000003', 'Seattle city, WA'),
+    la('LAUMT534266000000003', 'Seattle-Tacoma-Bellevue, WA Metropolitan Statistical Area'),
+    la('LAUCT296500000000003', 'St. Louis city, MO'),
+    la('LAUCN271370000000003', 'St. Louis County, MN'),
+    la('LAUCT172200000000003', 'East St. Louis city, IL'),
+    la('LAUCT115000000000003', 'Washington city, DC'),
+    la('LASST530000000000003', 'Washington'),
+    la('LASST360000000000003', 'New York'),
+    la('LAUCT365100000000003', 'New York city, NY'),
+    la('LAUCT451600000000003', 'Columbia city, SC'),
+    la('LAUCN050270000000003', 'Columbia County, AR'),
+    la('LAUCT391800000000003', 'Columbus city, OH'),
+    la('LASST480000000000003', 'Texas'),
+    la('LAUCN421010000000003', 'Philadelphia County/city, PA'),
+    // Markdown syntax in an upstream name: the notice must render it as text.
+    la('LAUCT539999900000003', 'Spokane *Valley* city_test [x], WA'),
+    other('SMU39171400000000001', 'SM', 'Cincinnati, OH-KY-IN'),
+    other('SMU29177800000000001', 'SM', 'Columbia, MO'),
+    other('SMU45179000000000001', 'SM', 'Columbia, SC'),
+    other('SMU18181800000000001', 'SM', 'Columbus, IN'),
+    other('SMU39181400000000001', 'SM', 'Columbus, OH'),
+    other('CUURA213SA0', 'CU', 'Cincinnati-Hamilton, OH-KY-IN'),
+    other('CUURS49DSA0', 'CU', 'Seattle-Tacoma-Bellevue, WA'),
+    other('CUURS35ASA0', 'CU', 'Washington, DC-MD-VA'),
+    other('CUURS12ASA0', 'CU', 'New York-Newark-Jersey City, NY-NJ-PA'),
+    // No decoded area: only the title says "Women".
+    {
+      seriesId: 'LNU04000002',
+      title: 'Unemployment Rate - Women',
+      surveyAbbr: 'LN',
+      seasonal: false,
+    },
+  ];
+  const NO_AREA =
+    'No series can match the area filter: no indexed area name, title, or SeriesID contains it.';
+  const GUIDANCE = 'Give area as a place name BLS publishes, a USPS state code, or an area code.';
+  const GENERIC =
+    'No matching series found. Try removing the survey/area/seasonal filter or broadening the query.';
+  const closest = (...names: string[]) => `${NO_AREA} Closest area names: ${names.join('; ')}.`;
+
+  beforeAll(() => startService({}, rows));
+  afterAll(() => stopService());
+
+  describe('keeps the generic notice when the area alone does not rule out every row (characterization)', () => {
+    it.each([
+      ['an area name holds', 'Seattle'],
+      ['only titles hold', 'women'],
+      ['only SeriesIDs hold', 'ST48'],
+      ['a USPS state code', 'WA'],
+      ['an area code naming an indexed area', '42660'],
+      ['a state FIPS code', '53'],
+    ])('%s: %j', async (_, area) => {
+      const { structured, text } = await call({ query: 'zzzqqq', area });
+      expect(structured.series).toEqual([]);
+      expect(structured.notice).toBe(GENERIC);
+      expect(text).toContain(GENERIC);
+    });
+
+    it('returns the area’s series for a query that matches', async () => {
+      const { structured } = await call({ query: 'unemployment rate', area: 'Seattle' });
+      expect(ids(structured).sort()).toEqual(['LAUCT536300000000003', 'LAUMT534266000000003']);
+      expect(structured.notice).toBeUndefined();
+    });
+  });
+
+  it.each([
+    [
+      'Cincinatti',
+      [
+        'Cincinnati city, OH',
+        'Cincinnati, OH-KY-IN',
+        'Cincinnati-Hamilton, OH-KY-IN',
+        'Cincinnati, OH-KY-IN Metropolitan Statistical Area',
+        'Cincinnati-Wilmington, OH-KY-IN Combined Statistical Area',
+      ],
+    ],
+    [
+      'Seattle, WA',
+      [
+        'Seattle city, WA',
+        'Seattle-Tacoma-Bellevue, WA',
+        'Seattle-Tacoma-Bellevue, WA Metropolitan Statistical Area',
+      ],
+    ],
+    ['St Louis', ['St. Louis County, MN', 'St. Louis city, MO', 'East St. Louis city, IL']],
+    ['Washington DC', ['Washington city, DC', 'Washington, DC-MD-VA']],
+    ['Washington D.C.', ['Washington city, DC', 'Washington, DC-MD-VA']],
+    ['New Yrok', ['New York', 'New York city, NY', 'New York-Newark-Jersey City, NY-NJ-PA']],
+    [
+      'Columbis',
+      ['Columbia, MO', 'Columbia, SC', 'Columbus, IN', 'Columbus, OH', 'Columbia County, AR'],
+    ],
+  ])('lists the closest area names for %j, quoting no area', async (area, names) => {
+    const { structured, text } = await call({ query: 'unemployment rate', area, limit: 5 });
+    expect(structured.series).toEqual([]);
+    expect(structured.totalCount).toBe(0);
+    expect(structured.notice).toBe(closest(...names));
+    expect(structured.notice).not.toContain(area);
+    expect(structured.notice).not.toContain('Try removing');
+    expect(quotedText(text)).toBe(structured.notice);
+    expect(text).toContain('No series returned.');
+  });
+
+  it.each(['zzzzzz', 'NYC', 'Philly', '%_%'])(
+    'says no area matches %j, with no names and no filter advice',
+    async (area) => {
+      const { structured, text } = await call({ query: 'unemployment rate', area });
+      expect(structured.series).toEqual([]);
+      expect(structured.notice).toBe(`${NO_AREA} ${GUIDANCE}`);
+      expect(quotedText(text)).toBe(structured.notice);
+    },
+  );
+
+  it.each(['03', '99999'])(
+    'says no area has the code %j, for a query that matches series elsewhere',
+    async (area) => {
+      expect((await call({ query: 'unemployment rate' })).structured.totalCount).toBeGreaterThan(0);
+      const { structured, text } = await call({ query: 'unemployment rate', area });
+      expect(structured.series).toEqual([]);
+      expect(structured.notice).toBe(
+        `No series can match the area filter: no indexed area has that code. ${GUIDANCE}`,
+      );
+      expect(structured.notice).not.toContain(area);
+      expect(quotedText(text)).toBe(structured.notice);
+    },
+  );
+
+  it('searches every survey for the area, whatever survey and seasonal filters the search applied', async () => {
+    const surveyed = await call({ query: 'unemployment rate', survey: 'LA', area: 'Columbis' });
+    expect(surveyed.structured.notice).toBe(
+      closest(
+        'Columbia, MO',
+        'Columbia, SC',
+        'Columbus, IN',
+        'Columbus, OH',
+        'Columbia County, AR',
+      ),
+    );
+    // Seattle rows exist, none seasonally adjusted: the area is not what emptied the list.
+    const seasonal = await call({
+      query: 'unemployment rate',
+      area: 'Seattle',
+      seasonal_adjustment: true,
+    });
+    expect(seasonal.structured.series).toEqual([]);
+    expect(seasonal.structured.notice).toBe(GENERIC);
+  });
+
+  it('prefixes a clamped limit to the no-area notice in one notice', async () => {
+    const { structured, text } = await call({
+      query: 'unemployment rate',
+      area: 'NYC',
+      limit: 500,
+    });
+    const notice = `Requested limit=500; applied limit=50. ${NO_AREA} ${GUIDANCE}`;
+    expect(structured.notice).toBe(notice);
+    expect(quotedText(text)).toBe(notice);
+  });
+
+  it('gives the no-area notice past the first page, since the list is empty at any offset', async () => {
+    const { structured } = await call({ query: 'unemployment rate', area: 'NYC', offset: 20 });
+    expect(structured.notice).toBe(`${NO_AREA} ${GUIDANCE}`);
+  });
+
+  it('renders upstream area names escaped in content[], raw in structuredContent', async () => {
+    const { structured, text } = await call({ query: 'unemployment rate', area: 'Spokanne' });
+    expect(structured.notice).toBe(closest('Spokane *Valley* city_test [x], WA'));
+    expect(text).not.toContain('*Valley*');
+    expect(quotedText(text)).toBe(structured.notice);
+  });
+
+  describe('bounds the lookup and the scan', () => {
+    const words = (n: number) =>
+      Array.from({ length: n }, (_, i) => `q${String.fromCharCode(97 + i)}`).join(' ');
+
+    it('runs both for an area of as many words as the longest name holds', async () => {
+      const { structured } = await call({ query: 'unemployment rate', area: words(9) });
+      expect(structured.notice).toBe(`${NO_AREA} ${GUIDANCE}`);
+    });
+
+    it('skips both for an area of more words, keeping the generic notice', async () => {
+      const { structured } = await call({ query: 'unemployment rate', area: words(10) });
+      expect(structured.notice).toBe(GENERIC);
+    });
+
+    it.each([1_000, 1_001, 60_000])(
+      'says no area matches a %i-character area, which no indexed field is long enough to hold',
+      async (n) => {
+        const { result, structured } = await call({
+          query: 'unemployment rate',
+          area: 'z'.repeat(n),
+        });
+        // A scan of the 60,000-character pattern would fail as "LIKE or GLOB pattern too complex".
+        expect(result.isError).not.toBe(true);
+        expect(structured.notice).toBe(`${NO_AREA} ${GUIDANCE}`);
+      },
+    );
   });
 });

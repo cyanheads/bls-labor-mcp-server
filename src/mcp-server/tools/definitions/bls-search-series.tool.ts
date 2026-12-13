@@ -69,7 +69,7 @@ export const blsSearchSeriesTool = tool('bls_search_series', {
       .string()
       .optional()
       .describe(
-        'Geographic area to narrow results to, case-insensitive. A USPS state code (TX) or 2-digit state FIPS code (48) selects the state: its statewide series, the areas in it (metro areas reaching into it included), and series with no decoded area whose title names it. An all-digit area code selects the area it names in every survey that decodes it: 3 digits a combined statistical area (CSA), 4 a CPI area (0000 is the U.S. city average), 5 a county FIPS or metro area (CBSA) code, 7 a city or town (state + place FIPS); a code naming no indexed area returns no series. Any other value, such as a place name ("Seattle") or a SeriesID fragment ("ST48"), matches as a substring of the area name, title, or SeriesID; another all-digit value does too, with a notice. Under survey OE with no indexed OE rows, area selects the OEWS areas to compose: a USPS state code or 2-digit state FIPS names the state, a 5-digit CBSA or 7-digit OEWS area code (0042660, 5300000) its area, and any other value is a substring of an OEWS area name; each metro or state it names also composes its state and national rows. Without this filter, a place query names in full (every distinctive word of it, e.g. "black hawk") ranks first among the series matching every query word; otherwise, among equal matches, current series rank first, then national ones.',
+        'Geographic area to narrow results to, case-insensitive. A USPS state code (TX) or 2-digit state FIPS code (48) selects the state: its statewide series, the areas in it (metro areas reaching into it included), and series with no decoded area whose title names it. An all-digit area code selects the area it names in every survey that decodes it: 3 digits a combined statistical area (CSA), 4 a CPI area (0000 is the U.S. city average), 5 a county FIPS or metro area (CBSA) code, 7 a city or town (state + place FIPS); a code naming no indexed area returns no series, with a notice saying so. Any other value, such as a place name ("Seattle") or a SeriesID fragment ("ST48"), matches as a substring of the area name, title, or SeriesID; another all-digit value does too, with a notice. When no area name, title, or SeriesID contains a value that is not all digits, the notice on the empty result says so and lists up to 5 indexed area names closest to it. Under survey OE with no indexed OE rows, area selects the OEWS areas to compose: a USPS state code or 2-digit state FIPS names the state, a 5-digit CBSA or 7-digit OEWS area code (0042660, 5300000) its area, and any other value is a substring of an OEWS area name; each metro or state it names also composes its state and national rows. Without this filter, a place query names in full (every distinctive word of it, e.g. "black hawk") ranks first among the series matching every query word; otherwise, among equal matches, current series rank first, then national ones.',
       ),
     seasonal_adjustment: z
       .boolean()
@@ -167,7 +167,7 @@ export const blsSearchSeriesTool = tool('bls_search_series', {
     capped: z
       .boolean()
       .describe(
-        'True when the FTS candidate pool, after the survey/area/seasonal filters, reached the internal cap (~1000), or when composing OEWS SeriesIDs stopped at its 50-row cap with combinations left. totalCount is then a lower bound and offset paging stops at the pool. Narrow the query, add filters, or use a direct SeriesID to get an exact count.',
+        'True when a candidate pool, after the survey/area/seasonal filters, reached the internal cap (~1000) — the full-text matches, or, under a survey or area filter, the rows of a survey the query names by concept (such as "cpi" for CU) — or when composing OEWS SeriesIDs stopped at its 50-row cap with combinations left. totalCount is then a lower bound and offset paging stops at the pool. Narrow the query, add filters, or use a direct SeriesID to get an exact count.',
       ),
     catalogSize: z
       .number()
@@ -201,11 +201,11 @@ export const blsSearchSeriesTool = tool('bls_search_series', {
       .string()
       .optional()
       .describe(
-        'Requested and applied limits when clamped, and how an all-digit area that is not an area code matched, plus guidance on unindexed surveys, offsets past the end, empty results, the next page, the capped candidate pool, or composed OEWS SeriesIDs, which stay unconfirmed until bls_get_series returns them. Absent when neither applies and this page ends an uncapped list of indexed series.',
+        'Requested and applied limits when clamped, and how an all-digit area that is not an area code matched, plus guidance on unindexed surveys, offsets past the end, empty results, an area no series can match (with the closest indexed area names for a place name), the next page, the capped candidate pool, or composed OEWS SeriesIDs, which stay unconfirmed until bls_get_series returns them. Absent when neither applies and this page ends an uncapped list of indexed series.',
       ),
   },
 
-  // The notice quotes the caller's survey filter, so it renders escaped.
+  // The notice quotes the caller's survey filter and upstream area names, so it renders escaped.
   enrichmentTrailer: { notice: { render: renderSeriesIdNotice } },
 
   async handler(input, ctx) {
@@ -273,7 +273,8 @@ export const blsSearchSeriesTool = tool('bls_search_series', {
     // One notice per response — prepend any clamp and all-digit-fragment
     // disclosure to the guidance. A page with results after it carries
     // next-page guidance; otherwise the precedence is un-indexed survey,
-    // offset past the end, no match, then the capped-pool note on a last page.
+    // offset past the end, no match (an area no row can satisfy first), then
+    // the capped-pool note on a last page.
     const range = `results ${offset + 1}–${offset + shown}`;
     if (result.composed) {
       // OEWS SeriesIDs composed from the OE code tables (#119). OE has no indexed
@@ -321,13 +322,28 @@ export const blsSearchSeriesTool = tool('bls_search_series', {
         `Offset ${offset} is past the last of ${total} results. Pass an offset below ${total} (offset 0 is the first page).`,
       );
     } else if (total === 0) {
-      const hasFilters =
-        survey !== undefined || area !== undefined || input.seasonal_adjustment !== undefined;
-      notice(
-        hasFilters
-          ? 'No matching series found. Try removing the survey/area/seasonal filter or broadening the query.'
-          : 'No matching series found. Try broadening the query, checking spelling, or using a BLS SeriesID directly.',
-      );
+      // An area no row can satisfy rules out every series on its own (#141). The
+      // notice never quotes `area`, which has no length limit; areaFilter echoes it.
+      const closest = area === undefined ? undefined : await service.unmatchedArea(area);
+      if (area !== undefined && closest !== undefined) {
+        const why =
+          areaForm(area).kind === 'text'
+            ? 'no indexed area name, title, or SeriesID contains it.'
+            : 'no indexed area has that code.';
+        const next =
+          closest.length > 0
+            ? `Closest area names: ${closest.join('; ')}.`
+            : 'Give area as a place name BLS publishes, a USPS state code, or an area code.';
+        notice(`No series can match the area filter: ${why} ${next}`);
+      } else {
+        const hasFilters =
+          survey !== undefined || area !== undefined || input.seasonal_adjustment !== undefined;
+        notice(
+          hasFilters
+            ? 'No matching series found. Try removing the survey/area/seasonal filter or broadening the query.'
+            : 'No matching series found. Try broadening the query, checking spelling, or using a BLS SeriesID directly.',
+        );
+      }
     } else if (capped) {
       notice(
         `Showing ${range}, the last of ${total} ranked candidates. The candidate pool is capped, so other series may also match. Narrow the query or add survey/area filters to reach them.`,

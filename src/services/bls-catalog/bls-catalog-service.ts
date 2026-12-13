@@ -36,6 +36,12 @@ import {
 import {
   AREA_CODE_SOURCES,
   type AreaIndex,
+  type AreaNames,
+  anyNameContains,
+  areaForm,
+  areaWords,
+  closestAreaNames,
+  indexAreaNames,
   indexAreas,
   type ResolvedArea,
   resolveArea,
@@ -392,6 +398,8 @@ const CONCEPT_ALIASES: ReadonlyArray<{ phrases: readonly string[]; surveys: read
     surveys: ['WP', 'PC'],
   },
   { phrases: ['jobs', 'job growth', 'payroll', 'nonfarm', 'wage', 'earnings'], surveys: ['CE'] },
+  /** The state and metro employment survey; every SM title already says "Earnings", and none says "jobs". */
+  { phrases: ['jobs', 'job growth', 'payroll', 'nonfarm'], surveys: ['SM'] },
   { phrases: ['job opening', 'labor turnover', 'job vacanc', 'quits', 'jolts'], surveys: ['JT'] },
   { phrases: ['unemployment', 'jobless', 'labor force participation'], surveys: ['LN'] },
   { phrases: ['productivity', 'output per hour'], surveys: ['PR', 'MP'] },
@@ -531,11 +539,22 @@ const MAX_SHORT_PREFIXES = 2;
 
 /**
  * An `area` longer than this is longer than any indexed title, area name, or
- * SeriesID (≤ 242 characters on the 2026-09-23 files), so no row can contain
- * it. The FTS query is skipped for it: SQLite rejects a `LIKE` pattern over
- * 50,000 bytes.
+ * SeriesID (titles run to a few hundred characters), so no row can contain
+ * it. The candidate queries are skipped for it: SQLite rejects a `LIKE`
+ * pattern over 50,000 bytes.
  */
 const MAX_AREA_LENGTH = 1_000;
+
+/**
+ * Whether any row can satisfy the lowercased `area`: a state or area code
+ * that resolves to indexed areas or names a state (for its area-less titles),
+ * or a substring no longer than `MAX_AREA_LENGTH`.
+ */
+function areaCanMatch(area: string, resolved: ResolvedArea | undefined): boolean {
+  return resolved
+    ? resolved.areas.size > 0 || resolved.state !== undefined
+    : area.length <= MAX_AREA_LENGTH;
+}
 
 /** The catalog table; its FTS5 index is `${CATALOG_TABLE}_fts`. */
 const CATALOG_TABLE = 'bls_catalog';
@@ -562,42 +581,115 @@ const NATIONAL_AREAS: ReadonlySet<string> = new Set([
   'All States',
 ]);
 
+/** An aggregate SeriesID pattern; with `when`, it counts only when a query token starts with one of those words. */
+interface AggregatePattern {
+  glob: string;
+  when?: readonly string[];
+}
+
 /**
- * Each survey's aggregate SeriesIDs as a SQLite `GLOB` pattern: `?` is any one
+ * Each survey's aggregate SeriesIDs as SQLite `GLOB` patterns: `?` is any one
  * character, every other character is a total code at its 1-based position,
- * and the pattern's length is the ID's. At equal score an aggregate leads its
- * breakdowns, and among rows matching every query word the candidate query
- * admits a national one first, after a place the query names. Ownership is
- * not a total code: the query's words choose it, so a private-industry query
- * still lifts the private aggregate.
+ * and a pattern's length is the ID's. A row matching any of its survey's
+ * patterns that count for the query (`activeAggregates`) is an aggregate. At
+ * equal score an aggregate leads its breakdowns, and among rows matching every
+ * query word the candidate query admits a national one first, after a place
+ * the query names. Ownership is not a total code: the query's words choose it,
+ * so a private-industry query still lifts the private aggregate.
  */
-const AGGREGATE_SERIES: ReadonlyMap<string, string> = new Map([
+const AGGREGATE_SERIES: ReadonlyMap<string, readonly AggregatePattern[]> = new Map([
   // Industry 000000 (4–9), size class 00 (17–18): Total nonfarm, All size classes.
-  ['JT', 'JT?000000???????00???'],
+  ['JT', [{ glob: 'JT?000000???????00???' }]],
   /**
    * Industry 0000 (7–10), occupation 000 (11–13), subcell 000 (14–16), and data
    * type D (17, cost per hour worked): its percent and percentile rows hold the
    * same codes before 17.
    */
-  ['CM', 'CM????0000000000D'],
+  ['CM', [{ glob: 'CM????0000000000D' }]],
   // Industry 0000 (7–10), occupation 000 (11–13), subcell 000 (14–16).
-  ['CI', 'CI????0000000000?'],
+  ['CI', [{ glob: 'CI????0000000000?' }]],
   // Industry 000000 (14–19), size class 00 (22–23).
-  ['BD', 'BD???????????000000??00?????'],
+  ['BD', [{ glob: 'BD???????????000000??00?????' }]],
+  /**
+   * Industry (11–18) and data type (19–20). Employment: Total Nonfarm
+   * `00000000`, All Employees `01`. Hours and earnings, which SM publishes for
+   * Total Private `05000000`, not Total Nonfarm: average weekly hours `02`
+   * (all employees) and `07` (production), average hourly earnings `03` and
+   * `08`, and average weekly earnings `11` and `30`. These count only for a
+   * query naming hours or earnings: otherwise they would lead Total Private
+   * employment for `total private` and the industries' employment for a jobs
+   * query. Every SM title says "Hours, and Earnings", so a one-word hours or
+   * earnings query ties an area's aggregates on score; the total whose title
+   * says the word twice leads them in candidate order, on bm25. Total Private
+   * employment is no aggregate: jobs queries keep Total Nonfarm first.
+   */
+  [
+    'SM',
+    [
+      { glob: 'SM????????0000000001' },
+      ...['02', '03', '07', '08', '11', '30'].map((type) => ({
+        glob: `SM????????05000000${type}`,
+        when: ['hour', 'earning'],
+      })),
+    ],
+  ],
   // Item SA0 (All items) from 9.
-  ['CU', 'CU??????SA0'],
-  ['CW', 'CW??????SA0'],
-  ['SU', 'SU??????SA0'],
+  ['CU', [{ glob: 'CU??????SA0' }]],
+  ['CW', [{ glob: 'CW??????SA0' }]],
+  ['SU', [{ glob: 'SU??????SA0' }]],
 ]);
 
-/** Whether `seriesId` matches its survey's `AGGREGATE_SERIES` pattern, as SQLite's `GLOB` reads it. */
-function isAggregate(survey: string, seriesId: string): boolean {
-  const pattern = AGGREGATE_SERIES.get(survey);
-  return (
-    pattern !== undefined &&
-    pattern.length === seriesId.length &&
-    [...pattern].every((c, i) => c === '?' || c === seriesId[i])
+/** Each survey's `AGGREGATE_SERIES` patterns that count for one query. */
+type Aggregates = ReadonlyMap<string, readonly string[]>;
+
+/**
+ * The `AGGREGATE_SERIES` patterns that count for a query of `tokens`: every
+ * pattern without a `when`, and one with it when a token starts with one of
+ * its words. The candidate queries and the rescore read the same set.
+ */
+function activeAggregates(tokens: readonly string[]): Aggregates {
+  return new Map(
+    [...AGGREGATE_SERIES].flatMap(([survey, patterns]) => {
+      const globs = patterns
+        .filter(({ when }) => !when || tokens.some((t) => when.some((w) => t.startsWith(w))))
+        .map(({ glob }) => glob);
+      return globs.length > 0 ? [[survey, globs] as const] : [];
+    }),
   );
+}
+
+/** Whether `seriesId` matches one of its survey's `aggregates`, as SQLite's `GLOB` reads them. */
+function isAggregate(aggregates: Aggregates, survey: string, seriesId: string): boolean {
+  return (
+    aggregates
+      .get(survey)
+      ?.some(
+        (glob) =>
+          glob.length === seriesId.length &&
+          [...glob].every((c, i) => c === '?' || c === seriesId[i]),
+      ) === true
+  );
+}
+
+/** The surveys whose rows decode an area; every row of the others is national. */
+const AREA_SURVEYS: ReadonlySet<string> = new Set(
+  SURVEYS.filter((s) => s.area).map((s) => s.abbr.toUpperCase()),
+);
+
+/** SQL true for a national row (no decoded area, or one of `NATIONAL_AREAS`, bound in order). */
+const NATIONAL_SQL = `(area_name IS NULL OR area_name IN (${[...NATIONAL_AREAS].map(() => '?').join(',')}))`;
+
+/**
+ * SQL true for a row matching one of its survey's `aggregates`, and its
+ * parameters: each survey, then its patterns, in the map's order.
+ */
+function aggregateSql(aggregates: Aggregates): { sql: string; params: string[] } {
+  return {
+    sql: `CASE survey_abbr ${[...aggregates.values()]
+      .map((globs) => `WHEN ? THEN (${globs.map(() => 'series_id GLOB ?').join(' OR ')})`)
+      .join(' ')} ELSE 0 END`,
+    params: [...aggregates].flatMap(([survey, globs]) => [survey, ...globs]),
+  };
 }
 
 /** Geographic boilerplate and modifiers do not identify a place on their own. */
@@ -659,6 +751,22 @@ const FUNCTION_WORDS: ReadonlySet<string> = new Set([
   'to',
   'with',
 ]);
+
+/**
+ * The singular a plural query token also matches (#137): the token without
+ * its final `s`, when it has four or more characters and does not end in
+ * `ss`, `us`, or `is` — never a function word or geographic boilerplate
+ * (`news` → `new`, `states` → `state`). It matches only as a whole word: as
+ * a prefix, `pet` reaches "petroleum" and `hour` "hourly". `-ies` stays
+ * literal, or `industries` would match "private industry".
+ */
+function singularOf(token: string): string | undefined {
+  if (token.length < 4 || !token.endsWith('s') || ['ss', 'us', 'is'].includes(token.slice(-2))) {
+    return undefined;
+  }
+  const singular = token.slice(0, -1);
+  return FUNCTION_WORDS.has(singular) || GEOGRAPHIC_STOP_WORDS.has(singular) ? undefined : singular;
+}
 
 /**
  * CPS demographic labels. A part of an area name made only of these (White
@@ -758,6 +866,45 @@ interface RankedSeries {
  */
 export function escapeLike(text: string): string {
   return text.replace(/[\\%_]/g, '\\$&');
+}
+
+/**
+ * The seasonal and `area` conditions of a candidate query, on `bls_catalog`
+ * columns, with their parameters in order. The area is a case-insensitive
+ * substring of `area_name`, `title`, or `series_id` — the rescore's area gate,
+ * pushed down as bound `LIKE` parameters. A resolved state or area code
+ * instead keeps rows whose `area_name` is one of its areas (one JSON-array
+ * parameter) and, for a state, rows with no decoded area whose title names it
+ * as a comma-separated part.
+ */
+function filterClauses(
+  seasonal: boolean | undefined,
+  area: string | ResolvedArea | undefined,
+): { where: string[]; params: SqlValue[] } {
+  const where: string[] = [];
+  const params: SqlValue[] = [];
+  if (typeof seasonal === 'boolean') {
+    where.push(`${CATALOG_TABLE}.seasonal = ?`);
+    params.push(seasonal ? 1 : 0);
+  }
+  if (typeof area === 'string') {
+    const pattern = `%${escapeLike(area)}%`;
+    where.push(
+      `(${AREA_MATCH_COLUMNS.map((c) => `${CATALOG_TABLE}.${c} LIKE ? ESCAPE '\\'`).join(' OR ')})`,
+    );
+    params.push(...AREA_MATCH_COLUMNS.map(() => pattern));
+  } else if (area) {
+    const inAreas = `${CATALOG_TABLE}.area_name IN (SELECT value FROM json_each(?))`;
+    params.push(JSON.stringify([...area.areas]));
+    if (area.state === undefined) where.push(inAreas);
+    else {
+      where.push(
+        `(${inAreas} OR (${CATALOG_TABLE}.area_name IS NULL AND (', ' || ${CATALOG_TABLE}.title || ',') LIKE ? ESCAPE '\\'))`,
+      );
+      params.push(`%, ${escapeLike(area.state)},%`);
+    }
+  }
+  return { where, params };
 }
 
 /**
@@ -1221,6 +1368,8 @@ export class BlsCatalogService {
   private newestYears: ReadonlyMap<string, number> = new Map();
   /** The decoded areas each state and area code of the `area` filter resolves to. */
   private areaIndex: AreaIndex = { codes: new Map(), states: new Map() };
+  /** The distinct decoded area names, for the closest names to an `area` no row contains. */
+  private areaNames: AreaNames = indexAreaNames([]);
   /** The surveys this deployment harvests, and their list as the sync state persists it. */
   private readonly surveys: readonly SurveyDefinition[];
   private readonly surveyList: string;
@@ -1252,9 +1401,9 @@ export class BlsCatalogService {
 
   /**
    * Re-read totals and per-survey counts and rebuild the geographic vocabulary,
-   * the area-filter index, and each survey's newest year. Runs on the first
-   * load and after each harvest — the index changes only then — so neither
-   * search nor bls_list_surveys pays for it. `count()` runs first so the store
+   * the area-filter index, the area names, and each survey's newest year. Runs
+   * on the first load and after each harvest — the index changes only then — so
+   * neither search nor bls_list_surveys pays for it. `count()` runs first so the store
    * finishes opening inside its own call, before `raw()` hands out the handle.
    */
   private async readIndexStats(): Promise<void> {
@@ -1269,6 +1418,7 @@ export class BlsCatalogService {
       .all()
       .map((r) => r.area_name);
     this.areaParts = indexAreaParts(areas);
+    this.areaNames = indexAreaNames(areas);
     // Each area code a SeriesID carries, with the area it names; `types` are
     // LAUS area types, the SeriesID's characters 4–5.
     const coded = AREA_CODE_SOURCES.flatMap(({ survey, types = [], start, length }) =>
@@ -1868,6 +2018,13 @@ export class BlsCatalogService {
     // Each distinct token once, up to MAX_QUERY_TOKENS: a repeat adds nothing
     // to the match, and the FTS query and the rescore both cost per token.
     const tokens = [...new Set(query.match(/[a-z0-9]+/g))].slice(0, MAX_QUERY_TOKENS);
+    const aggregates = activeAggregates(tokens);
+    // Plural tokens' singulars, which a row's words also match whole (#137).
+    const singulars = new Map<string, string>();
+    for (const t of tokens) {
+      const singular = singularOf(t);
+      if (singular !== undefined) singulars.set(t, singular);
+    }
     // The core measures `core` names beside their survey's alias, within the survey filter.
     const coreMeasures = tokens.includes('core')
       ? CORE_MEASURES.filter(
@@ -1899,7 +2056,9 @@ export class BlsCatalogService {
     const common = await this.store.getByIds(Object.keys(COMMON_SERIES));
     for (const row of common) candidates.set(row.series_id as string, toCatalog(row));
 
-    let ftsCapped = false;
+    // Set when a candidate query reached CANDIDATE_LIMIT: the full index likely
+    // has more matches, so total is a lower bound.
+    let capped = false;
     const wholeShortTerms = tokens.filter((t) => t.length === 1).length > MAX_SHORT_PREFIXES;
     // A row matches every query word when it matches each word that is not a
     // function word, in its own text or through a concept alias its survey
@@ -1921,13 +2080,18 @@ export class BlsCatalogService {
       tokens.some(
         (t) => t.length === 1 && query.endsWith(t) && !/[a-z0-9]/.test(query.at(-2) ?? ''),
       );
-    const areaMatchable =
-      !areaFilter ||
-      (resolvedArea
-        ? resolvedArea.areas.size > 0 || resolvedArea.state !== undefined
-        : areaFilter.length <= MAX_AREA_LENGTH);
+    const areaMatchable = !areaFilter || areaCanMatch(areaFilter, resolvedArea);
     if (tokens.length > 0 && areaMatchable) {
       const term = (t: string) => `"${t}"${wholeShortTerms && t.length === 1 ? '' : '*'}`;
+      /**
+       * A candidate matches any token, or a token's singular as a whole term.
+       * Admission as an all-words row takes the literal token: rows matching
+       * only a common singular ("job") would crowd the alias rows out.
+       */
+      const orTerms = tokens.flatMap((t) => {
+        const singular = singulars.get(t);
+        return singular === undefined ? [term(t)] : [term(t), `"${singular}"`];
+      });
       const every = (words: readonly string[]) => words.map(term).join(' AND ');
       // The rows that match every word, by the surveys an alias excuses from some of them.
       const allWords: AllWordsMatch[] = [];
@@ -1941,17 +2105,35 @@ export class BlsCatalogService {
         allWords.push({ match: every(required) });
       }
       const rows = await this.candidateRows(
-        tokens.map(term).join(' OR '),
+        orTerms.join(' OR '),
         surveyFilter,
         seasonFilter,
         resolvedArea ?? areaFilter,
         allWords,
         [...named],
+        aggregates,
       );
-      // If the FTS query returned exactly CANDIDATE_LIMIT rows the full index likely
-      // has more matches — total will be a lower bound.
-      ftsCapped = rows.length >= CANDIDATE_LIMIT;
+      capped = rows.length >= CANDIDATE_LIMIT;
       for (const row of rows) candidates.set(row.series_id as string, toCatalog(row));
+    }
+
+    // An alias names its surveys by words their titles lack, so under an area
+    // or survey filter the FTS match can miss every row of them the filters
+    // keep, the headlines included (#136). Those rows join, bounded, after the
+    // FTS candidates. Without either filter the headlines answer the alias,
+    // and the candidates stay as the FTS match leaves them.
+    if ((areaFilter || surveyFilter) && areaMatchable) {
+      const surveys = [...aliasSurveys].filter((s) => !surveyFilter || s === surveyFilter);
+      if (surveys.length > 0) {
+        const rows = await this.aliasRows(
+          surveys,
+          seasonFilter,
+          resolvedArea ?? areaFilter,
+          aggregates,
+        );
+        if (rows.length >= CANDIDATE_LIMIT) capped = true;
+        for (const row of rows) candidates.set(row.series_id as string, toCatalog(row));
+      }
     }
 
     // Score each candidate. Exact series ID match = highest priority.
@@ -2012,7 +2194,12 @@ export class BlsCatalogService {
       if (commonText !== undefined && startsWord(commonText, query, wholeQueryEnd)) score += 15;
 
       /**
-       * Token-level match. `matched` counts the tokens the row matches anywhere,
+       * Token-level match. A plural token that no field holds as written
+       * matches its singular there instead, as a whole word, in the title,
+       * area, item, and headline description, never in the SeriesID; a row
+       * naming the plural scores as the plural alone would, so an item that
+       * says "good" adds nothing to a title that says "goods".
+       * `matched` counts the tokens the row matches anywhere,
        * its headline description included, for the headline gate below;
        * `missing` counts the required words it matches nowhere (a word its
        * survey's alias covers counts as matched), and the required words left
@@ -2033,9 +2220,19 @@ export class BlsCatalogService {
       let missing = 0;
       for (const t of tokens) {
         const whole = t.length === 1 ? shortTerms : undefined;
-        const inTitle = whole ? whole.title.has(t) : startsWord(titleLower, t);
-        const inArea = whole ? whole.area.has(t) : startsWord(areaLower, t);
-        const inItem = whole ? whole.item.has(t) : startsWord(itemLower, t);
+        let inTitle = whole ? whole.title.has(t) : startsWord(titleLower, t);
+        let inArea = whole ? whole.area.has(t) : startsWord(areaLower, t);
+        let inItem = whole ? whole.item.has(t) : startsWord(itemLower, t);
+        let inCommon = whole
+          ? whole.common?.has(t) === true
+          : commonText !== undefined && startsWord(commonText, t);
+        const singular = singulars.get(t);
+        if (singular !== undefined && !(inTitle || inArea || inItem || inCommon)) {
+          inTitle = startsWord(titleLower, singular, true);
+          inArea = startsWord(areaLower, singular, true);
+          inItem = startsWord(itemLower, singular, true);
+          inCommon = commonText !== undefined && startsWord(commonText, singular, true);
+        }
         const inId = whole ? whole.id.has(t) : idLower.includes(t);
         /**
          * A function word is never required, so it weighs a quarter of a content
@@ -2047,14 +2244,7 @@ export class BlsCatalogService {
         if (inArea) score += weight;
         if (inItem) score += weight;
         if (inId) score += 3 * weight;
-        if (
-          inTitle ||
-          inArea ||
-          inItem ||
-          inId ||
-          (whole ? whole.common?.has(t) : commonText && startsWord(commonText, t)) ||
-          (isCore && t === 'core')
-        ) {
+        if (inTitle || inArea || inItem || inId || inCommon || (isCore && t === 'core')) {
           matched++;
         } else if (!FUNCTION_WORDS.has(t) && !aliasCovered?.has(t)) {
           missing++;
@@ -2091,7 +2281,7 @@ export class BlsCatalogService {
         s.endYear === undefined || newest === undefined || s.endYear >= newest - 1,
       );
       const national = areaFilter ? 0 : Number(!s.areaName || NATIONAL_AREAS.has(s.areaName));
-      const aggregate = Number(isAggregate(survey, s.seriesId));
+      const aggregate = Number(isAggregate(aggregates, survey, s.seriesId));
       scored.push({ s, exact: 0, words, place, score, current, national, aggregate });
     }
 
@@ -2117,7 +2307,42 @@ export class BlsCatalogService {
     const total = scored.length;
     const offset = input.offset ?? 0;
     const series = scored.slice(offset, offset + input.limit).map((x) => x.s);
-    return { series, total, capped: ftsCapped };
+    return { series, total, capped };
+  }
+
+  /**
+   * Why an `area` filter left a search empty, asked only once one has (#141):
+   * `undefined` when some row could satisfy the area, so another filter or the
+   * query emptied it; otherwise the decoded area names closest to the area, up
+   * to five — none for a state or area code, which has no spelling to correct.
+   * A state or area code that resolves to no indexed area and no state, and
+   * text longer than `MAX_AREA_LENGTH` (longer than any indexed field), match
+   * no row by construction. Other text matches none when no decoded area name
+   * (checked in memory) and no title or SeriesID (one scan of the index)
+   * contains it, case-insensitively as the filter reads it. Text with more
+   * words than any area name holds is no place name to correct, and is not
+   * checked: `undefined`. An all-digit fragment is `undefined` too; the tool
+   * already discloses it.
+   */
+  async unmatchedArea(area: string): Promise<string[] | undefined> {
+    const lower = area.toLowerCase();
+    const resolved = resolveArea(lower, this.areaIndex);
+    if (resolved) return areaCanMatch(lower, resolved) ? undefined : [];
+    if (areaForm(lower).kind === 'fragment') return undefined;
+    if (!areaCanMatch(lower, undefined)) return [];
+    const words = areaWords(lower);
+    if (words.length > this.areaNames.maxWords) return undefined;
+    if (anyNameContains(this.areaNames, lower)) return undefined;
+    const pattern = `%${escapeLike(lower)}%`;
+    const db = await this.store.raw();
+    const contained = db
+      .prepare<{ hit: number }>(
+        `SELECT EXISTS(SELECT 1 FROM ${CATALOG_TABLE}
+         WHERE title LIKE ? ESCAPE '\\' OR series_id LIKE ? ESCAPE '\\') AS hit`,
+      )
+      .get(pattern, pattern);
+    if (contained?.hit) return undefined;
+    return closestAreaNames(words, this.areaNames);
   }
 
   /**
@@ -2125,15 +2350,10 @@ export class BlsCatalogService {
    * with structured filters applied so the cap bounds only rows that pass
    * them. Rows matching every required word (`allWords`) are admitted first,
    * those in an area the query names (`named`) leading them, then the national
-   * aggregates (`AGGREGATE_SERIES`; every aggregate under an explicit `area`),
-   * so a total that tied breakdowns would crowd past the cap still reaches the
-   * rescore; then the rest in bm25 order — rows with no decoded area included.
-   * The area is a
-   * case-insensitive substring of `area_name`, `title`, or `series_id` — the
-   * rescore's area gate, pushed down as bound `LIKE` parameters. A resolved
-   * state or area code instead keeps rows whose `area_name` is one of its
-   * areas (one JSON-array parameter) and, for a state, rows with no decoded
-   * area whose title names it as a comma-separated part.
+   * aggregates (the query's `aggregates`; every aggregate under an explicit
+   * `area`), so a total that tied breakdowns would crowd past the cap still
+   * reaches the rescore; then the rest in bm25 order — rows with no decoded
+   * area included. The seasonal and area filters are `filterClauses`.
    * `MirrorStore.query` has no substring operator, hence the raw handle; the
    * SELECT keeps the store's own relevance form (FTS JOIN, `MATCH`, `bm25()`).
    */
@@ -2144,6 +2364,7 @@ export class BlsCatalogService {
     area: string | ResolvedArea | undefined,
     allWords: readonly AllWordsMatch[],
     named: readonly string[],
+    aggregates: Aggregates,
   ): Promise<MirrorRow[]> {
     const allWordsParams: SqlValue[] = [];
     const condition = ({ match }: AllWordsMatch) => {
@@ -2169,27 +2390,9 @@ export class BlsCatalogService {
       where.push(`${CATALOG_TABLE}.survey_abbr = ?`);
       params.push(survey);
     }
-    if (typeof seasonal === 'boolean') {
-      where.push(`${CATALOG_TABLE}.seasonal = ?`);
-      params.push(seasonal ? 1 : 0);
-    }
-    if (typeof area === 'string') {
-      const pattern = `%${escapeLike(area)}%`;
-      where.push(
-        `(${AREA_MATCH_COLUMNS.map((c) => `${CATALOG_TABLE}.${c} LIKE ? ESCAPE '\\'`).join(' OR ')})`,
-      );
-      params.push(...AREA_MATCH_COLUMNS.map(() => pattern));
-    } else if (area) {
-      const inAreas = `${CATALOG_TABLE}.area_name IN (SELECT value FROM json_each(?))`;
-      params.push(JSON.stringify([...area.areas]));
-      if (area.state === undefined) where.push(inAreas);
-      else {
-        where.push(
-          `(${inAreas} OR (${CATALOG_TABLE}.area_name IS NULL AND (', ' || ${CATALOG_TABLE}.title || ',') LIKE ? ESCAPE '\\'))`,
-        );
-        params.push(`%, ${escapeLike(area.state)},%`);
-      }
-    }
+    const filters = filterClauses(seasonal, area);
+    where.push(...filters.where);
+    params.push(...filters.params);
     const db = await this.store.raw();
     /**
      * One admission rank, so the all-words match runs once per row: 0 for a
@@ -2199,18 +2402,18 @@ export class BlsCatalogService {
      * national key outranks its aggregate key: a state aggregate admitted
      * early would crowd out national rows that outrank it. `area_name IN (…)`
      * is NULL for a row with no decoded area, which would void the sum, hence
-     * the IS NULL guards.
+     * the IS NULL guards. A `CASE` tests the aggregate patterns on national
+     * rows only: an `AND` here evaluates both sides on every candidate.
      */
     const place =
       named.length > 0
         ? `2 * (area_name IS NOT NULL AND area_name IN (${named.map(() => '?').join(',')})) + `
         : '';
     const national = area ? [] : [...NATIONAL_AREAS];
-    const nationalSql =
-      national.length > 0
-        ? `(area_name IS NULL OR area_name IN (${national.map(() => '?').join(',')})) AND `
-        : '';
-    const aggregate = `${nationalSql}CASE survey_abbr ${[...AGGREGATE_SERIES].map(() => 'WHEN ? THEN series_id GLOB ?').join(' ')} ELSE 0 END`;
+    const aggregated = aggregateSql(aggregates);
+    const aggregate = area
+      ? aggregated.sql
+      : `CASE WHEN ${NATIONAL_SQL} THEN ${aggregated.sql} ELSE 0 END`;
     return db
       .prepare<MirrorRow>(
         `SELECT * FROM (
@@ -2226,7 +2429,53 @@ export class BlsCatalogService {
         ...params,
         ...named,
         ...national,
-        ...[...AGGREGATE_SERIES].flat(),
+        ...aggregated.params,
+        CANDIDATE_LIMIT,
+      );
+  }
+
+  /**
+   * Up to `CANDIDATE_LIMIT` rows of `surveys` inside the seasonal and area
+   * filters (`filterClauses`): the rows a concept alias names under a filter,
+   * which the FTS match misses when their titles lack the alias words (#136).
+   * National rows come first unless `area` is explicit, then each survey's
+   * aggregates (the query's `aggregates`), then index order — the rescore's
+   * own tie-breaks, so a survey past the bound keeps the rows that would lead
+   * it. A key sorts only where it can vary: every row of a survey that decodes
+   * no area is national, and a survey with no aggregate pattern has none. With
+   * neither key, index order alone lets SQLite read one survey's rows from its
+   * index and stop at the bound, where sorting constant keys reads them all.
+   */
+  private async aliasRows(
+    surveys: readonly string[],
+    seasonal: boolean | undefined,
+    area: string | ResolvedArea | undefined,
+    aggregates: Aggregates,
+  ): Promise<MirrorRow[]> {
+    const filters = filterClauses(seasonal, area);
+    const where = [
+      `${CATALOG_TABLE}.survey_abbr IN (${surveys.map(() => '?').join(',')})`,
+      ...filters.where,
+    ];
+    const national = !area && surveys.some((s) => AREA_SURVEYS.has(s));
+    const aggregated = surveys.some((s) => aggregates.has(s))
+      ? aggregateSql(aggregates)
+      : undefined;
+    const order = [
+      ...(national ? [`${NATIONAL_SQL} DESC`] : []),
+      ...(aggregated ? [`${aggregated.sql} DESC`] : []),
+      'rowid',
+    ];
+    return (await this.store.raw())
+      .prepare<MirrorRow>(
+        `SELECT * FROM ${CATALOG_TABLE} WHERE ${where.join(' AND ')}
+         ORDER BY ${order.join(', ')} LIMIT ?`,
+      )
+      .all(
+        ...surveys,
+        ...filters.params,
+        ...(national ? NATIONAL_AREAS : []),
+        ...(aggregated?.params ?? []),
         CANDIDATE_LIMIT,
       );
   }

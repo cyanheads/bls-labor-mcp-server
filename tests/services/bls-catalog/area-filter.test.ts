@@ -12,6 +12,9 @@ import {
   AREA_CODE_SOURCES,
   areaForm,
   areaKey,
+  areaWords,
+  closestAreaNames,
+  indexAreaNames,
   indexAreas,
   resolveArea,
   statesOf,
@@ -216,5 +219,152 @@ describe('indexAreas and resolveArea (#110)', () => {
     for (const length of lengths) {
       expect(areaForm('1'.repeat(length)).kind, `length ${length}`).toBe('code');
     }
+  });
+});
+
+describe('areaWords (#141)', () => {
+  it.each([
+    ['Washington D.C.', ['washington', 'dc']],
+    ['St. Louis', ['st', 'louis']],
+    ['Seattle-Tacoma-Bellevue, WA', ['seattle', 'tacoma', 'bellevue', 'wa']],
+    ['New York new YORK', ['new', 'york']],
+    ['Coeur d’Alene', ['coeur', 'd', 'alene']],
+    ['Mayagüez', ['mayagüez']],
+    ['%_%', []],
+    ['', []],
+  ])('reads %j as %j', (text, words) => {
+    expect(areaWords(text)).toEqual(words);
+  });
+
+  it.each<TextShape>([
+    ['one long word', (n) => 'a'.repeat(n)],
+    ['dotted initials', (n) => 'a.'.repeat(Math.ceil(n / 2)).slice(0, n)],
+    ['punctuation only', (n) => '%_'.repeat(Math.ceil(n / 2)).slice(0, n)],
+    ...LINE_BREAK_SHAPES,
+  ])(
+    'runs in linear time on %s',
+    (label, text) => {
+      expectLinearCpuTime(areaWords, text, label, 50);
+    },
+    0,
+  );
+});
+
+describe('indexAreaNames and closestAreaNames (#141)', () => {
+  /** Decoded area names from the 2026 LABSTAT files, near misses of each other included. */
+  const NAMES = [
+    'Texas',
+    'Texas County, MO',
+    'Bixby city, Tulsa County part, OK',
+    'Tucson, AZ',
+    'Ruston, LA Micropolitan Statistical Area',
+    'Phoenix city, AZ',
+    'Phenix City city, AL',
+    'Phoenix-Mesa-Chandler, AZ Metropolitan Statistical Area',
+    'Kansas City city, KS',
+    'Kansas City city, MO',
+    'Kansas City, MO-KS',
+    'Agoura Hills city, CA',
+    'All States',
+    'Alamance County, NC',
+    'Ada County, ID',
+    'Mayaguez, PR',
+    'U.S. city average',
+    'Pittsburgh, PA',
+    'Pittsburg County, OK',
+    'Seattle city, WA',
+    'Washington',
+    'Washington city, DC',
+    'Washington, DC-MD-VA',
+    'New York',
+    'New York city, NY',
+    'Columbia city, SC',
+    'Columbia, MO',
+    'Columbus, OH',
+    'Columbus city, OH',
+    'Philadelphia County/city, PA',
+    'Cincinnati, OH-KY-IN Metropolitan Statistical Area, KY part',
+  ];
+  const index = indexAreaNames(NAMES);
+  const closest = (area: string, names = index) => closestAreaNames(areaWords(area), names);
+
+  it('records the most words any name holds, repeats counted', () => {
+    expect(index.maxWords).toBe(9);
+    expect(indexAreaNames([]).maxWords).toBe(0);
+  });
+
+  it.each([
+    ['Texsa', ['Texas', 'Texas County, MO']],
+    ['Tuscon', ['Tucson, AZ']],
+    [
+      'Pheonix',
+      [
+        'Phoenix city, AZ',
+        'Phenix City city, AL',
+        'Phoenix-Mesa-Chandler, AZ Metropolitan Statistical Area',
+      ],
+    ],
+    ['Kanas City', ['Kansas City city, KS', 'Kansas City city, MO', 'Kansas City, MO-KS']],
+    ['Columbis', ['Columbia, MO', 'Columbus, OH', 'Columbia city, SC', 'Columbus city, OH']],
+    ['New Yrok', ['New York', 'New York city, NY']],
+    ['Washington D.C.', ['Washington city, DC', 'Washington, DC-MD-VA']],
+    ['Seattl WA', ['Seattle city, WA']],
+    ['Mayagüez', ['Mayaguez, PR']],
+    ['US city average', ['U.S. city average']],
+    // One edit from `pittsburg`, two from `pittsburgh`.
+    ['Pittsbrug', ['Pittsburg County, OK', 'Pittsburgh, PA']],
+  ])('lists %j as %j', (area, names) => {
+    expect(closest(area)).toEqual(names);
+  });
+
+  it.each([
+    ['NYC', 'a word under 4 characters must match exactly'],
+    ['Philly', 'two edits of a 6-character word'],
+    ['Seatel', 'two edits of a 6-character word'],
+    ['Seattle metro', 'one word no name holds'],
+    ['%_%', 'no words'],
+  ])('lists nothing for %j: %s', (area) => {
+    expect(closest(area)).toEqual([]);
+  });
+
+  describe('edit allowance by word length', () => {
+    const names = indexAreaNames(['Abc Town', 'Abcd Town', 'Abcdefg Town', 'Abcdefgh Town']);
+
+    it.each([
+      ['abc', ['Abc Town']],
+      ['abd', []],
+      // One substitution from `abcd`, one deletion from `abc`.
+      ['abce', ['Abc Town', 'Abcd Town']],
+      ['bacd', ['Abcd Town']],
+      ['abef', []],
+      ['abcdefx', ['Abcdefg Town']],
+      ['abcdexx', []],
+      ['abcdefgx', ['Abcdefg Town', 'Abcdefgh Town']],
+      ['abcdefxx', ['Abcdefg Town', 'Abcdefgh Town']],
+      ['abcdexxx', []],
+    ])('%j → %j', (area, expected) => {
+      expect(closest(area, names)).toEqual(expected);
+    });
+  });
+
+  it('orders by summed distance, then fewer words, then name, and lists at most five', () => {
+    const names = indexAreaNames([
+      'Alphx Bets',
+      'Alphx Beta',
+      'Alpha Beta Zeta',
+      'Alpha Bets',
+      'Alpha Beta Gamma',
+      'Alpha Beta',
+    ]);
+    expect(closest('alpha beta', names)).toEqual([
+      'Alpha Beta',
+      'Alpha Beta Gamma',
+      'Alpha Beta Zeta',
+      'Alpha Bets',
+      'Alphx Beta',
+    ]);
+    expect(closestAreaNames(areaWords('alpha beta'), names, 6).at(-1)).toBe('Alphx Bets');
+    // Each word takes its nearest word of the name; a repeated word counts once.
+    expect(closest('beta alpha alpha', names)).toEqual(closest('alpha beta', names));
   });
 });

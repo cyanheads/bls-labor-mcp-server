@@ -133,9 +133,7 @@ export interface SurveyDefinition {
  * load ended that way.
  */
 export type CatalogReadiness =
-  | { status: 'ready' }
-  | { status: 'loading' }
-  | { status: 'unavailable'; error: string };
+  { status: 'ready' } | { status: 'loading' } | { status: 'unavailable'; error: string };
 
 /**
  * How bls_search_series reaches a survey (#121): `indexed` when the index holds
@@ -143,8 +141,7 @@ export type CatalogReadiness =
  * SeriesIDs from code tables (OEWS without indexed OE rows), `none` otherwise.
  */
 export type SurveySearchCoverage =
-  | { searchCoverage: 'indexed'; seriesIndexed: number }
-  | { searchCoverage: 'composed' | 'none' };
+  { searchCoverage: 'indexed'; seriesIndexed: number } | { searchCoverage: 'composed' | 'none' };
 
 /**
  * One survey's harvest outcome. `indexed`: its `.series` body parsed whole,

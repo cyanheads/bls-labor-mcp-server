@@ -3,7 +3,8 @@
  * state FIPS code names a state; an all-digit code of 3, 4, 5, or 7 digits
  * names the CSA, CPI area, county or metro area, or city it encodes. Both
  * resolve to decoded area names in every indexed survey. Any other value is a
- * case-insensitive substring of the area name, title, or SeriesID.
+ * case-insensitive substring of the area name, title, or SeriesID; when no
+ * row holds it, the decoded area names closest to it are named instead.
  * @module services/bls-catalog/area-filter
  */
 
@@ -279,4 +280,155 @@ export function resolveArea(area: string, index: AreaIndex): ResolvedArea | unde
       return unreachable;
     }
   }
+}
+
+/** A run of letters, digits, and the combining marks on them: one word of an area name. */
+const WORD = /[\p{L}\p{N}\p{M}]+/gu;
+
+/** The lowercase words of `text`, periods dropped first (`D.C.` → `dc`, `St.` → `st`), repeats kept. */
+function wordsOf(text: string): string[] {
+  return text.toLowerCase().replaceAll('.', '').match(WORD) ?? [];
+}
+
+/** The distinct lowercase words of an `area` value, as {@link closestAreaNames} compares them. Linear in `text`. */
+export function areaWords(text: string): string[] {
+  return [...new Set(wordsOf(text))];
+}
+
+/** One decoded area name, as the closest-name lookup reads it. */
+interface NameEntry {
+  /** The name lowercased, for the substring check the `area` filter makes. */
+  lower: string;
+  name: string;
+  /** Its words, repeats counted: fewer words rank first at equal distance. */
+  wordCount: number;
+}
+
+/** The distinct decoded area names, indexed by word for {@link closestAreaNames}. */
+export interface AreaNames {
+  /** Word length → the distinct name words of that length. */
+  byLength: ReadonlyMap<number, readonly string[]>;
+  /** Name word → the names holding it. */
+  byWord: ReadonlyMap<string, readonly NameEntry[]>;
+  entries: readonly NameEntry[];
+  /** The most words any name holds, repeats counted. */
+  maxWords: number;
+}
+
+/** Index the distinct decoded area names by word and by word length. */
+export function indexAreaNames(areas: Iterable<string>): AreaNames {
+  const entries: NameEntry[] = [];
+  const byWord = new Map<string, NameEntry[]>();
+  const byLength = new Map<number, string[]>();
+  let maxWords = 0;
+  for (const name of areas) {
+    const words = wordsOf(name);
+    const entry = { name, lower: name.toLowerCase(), wordCount: words.length };
+    entries.push(entry);
+    maxWords = Math.max(maxWords, words.length);
+    for (const word of new Set(words)) {
+      const holders = byWord.get(word);
+      if (holders) {
+        holders.push(entry);
+        continue;
+      }
+      byWord.set(word, [entry]);
+      const sameLength = byLength.get(word.length);
+      if (sameLength) sameLength.push(word);
+      else byLength.set(word.length, [word]);
+    }
+  }
+  return { byWord, byLength, entries, maxWords };
+}
+
+/** Whether some decoded area name contains `lower`, the lowercased `area`, as the filter matches it. */
+export function anyNameContains(names: AreaNames, lower: string): boolean {
+  return names.entries.some((entry) => entry.lower.includes(lower));
+}
+
+/** Edits a word may be from a name word: none under 4 characters, 1 at 4–7, 2 from 8. */
+function editsAllowed(word: string): number {
+  return word.length < 4 ? 0 : word.length < 8 ? 1 : 2;
+}
+
+/**
+ * Optimal-string-alignment distance between `a` and `b` — insertions,
+ * deletions, substitutions, and adjacent transpositions, each one edit — or
+ * `cap + 1` once it must exceed `cap`. O(|a|·|b|), over words whose lengths
+ * differ by at most `cap`.
+ */
+function editDistance(a: string, b: string, cap: number): number {
+  const far = cap + 1;
+  let before = new Uint8Array(b.length + 1);
+  let prev = Uint8Array.from({ length: b.length + 1 }, (_, j) => Math.min(j, far));
+  for (let i = 1; i <= a.length; i++) {
+    const row = new Uint8Array(b.length + 1);
+    let rowMin = Math.min(i, far);
+    row[0] = rowMin;
+    for (let j = 1; j <= b.length; j++) {
+      const substitute = (prev[j - 1] ?? far) + (a[i - 1] === b[j - 1] ? 0 : 1);
+      let d = Math.min((prev[j] ?? far) + 1, (row[j - 1] ?? far) + 1, substitute);
+      if (i > 1 && j > 1 && a[i - 1] === b[j - 2] && a[i - 2] === b[j - 1]) {
+        d = Math.min(d, (before[j - 2] ?? far) + 1);
+      }
+      row[j] = Math.min(d, far);
+      rowMin = Math.min(rowMin, d);
+    }
+    if (rowMin > cap) return far;
+    before = prev;
+    prev = row;
+  }
+  return prev[b.length] ?? far;
+}
+
+/**
+ * The name words within `word`'s allowed edits, with their distance. Only
+ * words within that many characters of its length are compared, so a word
+ * longer than every name word by more than two compares with none.
+ */
+function nearWords(word: string, names: AreaNames): [string, number][] {
+  const allowed = editsAllowed(word);
+  if (allowed === 0) return names.byWord.has(word) ? [[word, 0]] : [];
+  const near: [string, number][] = [];
+  for (let length = word.length - allowed; length <= word.length + allowed; length++) {
+    for (const candidate of names.byLength.get(length) ?? []) {
+      const d = editDistance(word, candidate, allowed);
+      if (d <= allowed) near.push([candidate, d]);
+    }
+  }
+  return near;
+}
+
+/**
+ * The decoded area names closest to an `area` value's `words` (from
+ * {@link areaWords}): every word within its allowed edits of some word of
+ * the name — exact under 4 characters, 1 edit at 4–7, 2 from 8, a
+ * transposition one edit — the name's distance the sum of each word's
+ * nearest. Ordered by distance, then fewer words, then name; at most
+ * `limit`. Each word costs one pass over the name words of nearby lengths,
+ * and the lookup stops at the first word no name holds.
+ */
+export function closestAreaNames(words: readonly string[], names: AreaNames, limit = 5): string[] {
+  let distances: Map<NameEntry, number> | undefined;
+  for (const word of words) {
+    const next = new Map<NameEntry, number>();
+    for (const [nameWord, d] of nearWords(word, names)) {
+      for (const entry of names.byWord.get(nameWord) ?? []) {
+        if (distances && !distances.has(entry)) continue;
+        const best = next.get(entry);
+        if (best === undefined || d < best) next.set(entry, d);
+      }
+    }
+    if (distances) for (const [entry, d] of next) next.set(entry, d + (distances.get(entry) ?? 0));
+    distances = next;
+    if (distances.size === 0) return [];
+  }
+  if (!distances) return [];
+  return [...distances]
+    .sort(
+      ([a, da], [b, db]) =>
+        da - db || a.wordCount - b.wordCount || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0),
+    )
+    .slice(0, limit)
+    .map(([entry]) => entry.name);
 }

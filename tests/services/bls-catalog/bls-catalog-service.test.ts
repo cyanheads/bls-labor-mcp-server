@@ -14,9 +14,14 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { AppConfig } from '@cyanheads/mcp-ts-core/config';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
-import { type MirrorRow, sqliteMirrorStore } from '@cyanheads/mcp-ts-core/mirror';
+import {
+  type MirrorRow,
+  type MirrorStore,
+  type SqlValue,
+  sqliteMirrorStore,
+} from '@cyanheads/mcp-ts-core/mirror';
 import type { StorageService } from '@cyanheads/mcp-ts-core/storage';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, type MockInstance, vi } from 'vitest';
 import { resetServerConfig } from '@/config/server-config.js';
 import {
   BlsCatalogService,
@@ -99,6 +104,23 @@ function erroringBody(error: Error): Response {
       },
     }),
   );
+}
+
+/**
+ * The statements `svc`'s store prepares from now on, each with a spy on its
+ * `all` recording the parameters every run binds, and the store's own
+ * `prepare`, unspied.
+ */
+async function preparedStatements(svc: BlsCatalogService) {
+  const db = await (svc as unknown as { store: MirrorStore }).store.raw();
+  const prepare = db.prepare.bind(db);
+  const statements: { sql: string; all: MockInstance<(...params: SqlValue[]) => unknown[]> }[] = [];
+  vi.spyOn(db, 'prepare').mockImplementation((sql: string) => {
+    const statement = prepare(sql);
+    statements.push({ sql, all: vi.spyOn(statement, 'all') });
+    return statement;
+  });
+  return { prepare, statements };
 }
 
 /**
@@ -4214,8 +4236,12 @@ describe('BlsCatalogService.search — national rows first at equal score', () =
     const noTieBreak = await svc.search(search('quits', { area: 'a' }));
     // Every row matches "a" (its title says "All size classes"); the national row
     // keeps its bm25 place among the ties instead of moving to the front.
-    expect(noTieBreak.series.map((s) => s.seriesId)[0]).not.toBe('JTS000000000000000QUR');
-    expect(noTieBreak.total).toBe(5);
+    const order = noTieBreak.series.map((s) => s.seriesId);
+    expect(order[0]).not.toBe('JTS000000000000000QUR');
+    // The five quits rows lead; the "quits" alias admits the JT hires rows inside the area behind them (#136).
+    expect(order.slice(0, 5).every((id) => id.endsWith('QUR'))).toBe(true);
+    expect(order.slice(5).sort()).toEqual(['JTS000000000000000HIR', 'JTS000000010000000HIR']);
+    expect(noTieBreak.total).toBe(7);
   });
 });
 
@@ -4445,8 +4471,18 @@ describe('BlsCatalogService.search — currency, the JOLTS aggregate, and core m
   const CU_CORE = [['CUSR0000SA0L1E', 'CUUR0000SA0L1E'], ['CUUR0100SA0L1E']];
   const WP_CORE = [['WPSFD49104', 'WPUFD49104', 'WPUFD49116'], []];
 
+  it('leads "core inflation" (survey "CU") with its core measure, every other CU row below the core rows', async () => {
+    const svc = await seedAndLoad(CORE);
+    const result = await ids(svc, search('core inflation', { survey: 'CU', limit: 50 }));
+    const [leaders = [], rest = []] = CU_CORE;
+    expect(new Set(result.slice(0, leaders.length))).toEqual(new Set(leaders));
+    const core = [...leaders, ...rest].map((id) => result.indexOf(id));
+    expect(Math.min(...core)).toBeGreaterThanOrEqual(0);
+    // The survey filter admits every CU row through the alias (#136); the near-miss item ranks below the core rows.
+    expect(result.indexOf('CUUR0000SA0L12E')).toBeGreaterThan(Math.max(...core));
+  });
+
   it.each<[string, string | undefined, string[][]]>([
-    ['core inflation', 'CU', CU_CORE],
     ['core inflation', undefined, CU_CORE],
     ['core cpi', undefined, CU_CORE],
     ['CPI core', undefined, CU_CORE],
@@ -4545,8 +4581,8 @@ describe('BlsCatalogService.search — survey aggregates lead their breakdowns (
   );
 
   /**
-   * Real 0.7.1 CM and CI rows. The percentile rows say "costs", so a "costs"
-   * query scores them above the totals, whose titles say "cost".
+   * Real 0.7.1 CM and CI rows. The percentile rows say "costs" and the totals
+   * "cost", which a "costs" query also matches as its singular (#137).
    */
   const PRIVATE: CatalogSeries[] = [
     cm(
@@ -4586,13 +4622,14 @@ describe('BlsCatalogService.search — survey aggregates lead their breakdowns (
     ),
   ];
 
-  it('ranks the CM and CI totals above the equal-score industry breakdowns, below a better score', async () => {
+  it('ranks the CM and CI totals above the equal-score industry breakdowns', async () => {
     const svc = await seedAndLoad(PRIVATE);
     const result = await ids(
       svc,
       search('employer costs total compensation private industry', { limit: 50 }),
     );
-    expect(result[0]).toBe('CMU2010000000000N');
+    // The private total ties its 90th-percentile row once "costs" matches "cost", and leads it as the aggregate (#137).
+    expect(result[0]).toBe('CMU2010000000000D');
     const lastTotal = Math.max(
       result.indexOf('CMU2010000000000D'),
       result.indexOf('CIS2010000000000I'),
@@ -4854,6 +4891,310 @@ describe('BlsCatalogService.search — survey aggregates lead their breakdowns (
       const svc = await seedAndLoad(order);
       expect(await ids(svc, search('urban consumers'))).toEqual(['CUUR0000SAF1', 'CUURS49DSA0']);
     }
+  });
+
+  /** An SM All Employees row as its survey titles it. */
+  const sm = (seriesId: string, industry: string, area: string) =>
+    row(
+      seriesId,
+      'SM',
+      `SAE - State and Area Employment, Hours, and Earnings - All Employees, In Thousands - ${industry} - ${area}`,
+      area,
+      industry,
+    );
+  /**
+   * Real 0.8.0 rows. No SM title says "jobs"; the IP row does, and the CE rows
+   * answer to the "jobs" alias. Each area's construction row seeds before its
+   * total nonfarm, so candidate order alone would lead with it.
+   */
+  const JOBS: CatalogSeries[] = [
+    sm('SMS06000002000000001', 'Construction', 'California'),
+    sm('SMS06000004200000001', 'Retail Trade', 'California'),
+    sm('SMS06000000000000001', 'Total Nonfarm', 'California'),
+    sm('SMS53426602000000001', 'Construction', 'Seattle-Tacoma-Bellevue, WA'),
+    sm('SMS53426600000000001', 'Total Nonfarm', 'Seattle-Tacoma-Bellevue, WA'),
+    {
+      seriesId: 'IPUZN______W200060000',
+      title: 'Annual employment (thousands of jobs) for private nonfarm, California',
+      surveyAbbr: 'IP',
+      seasonal: false,
+      areaName: 'California',
+      itemName: 'Employment (Thousands of jobs)',
+      endYear: 2025,
+    },
+    {
+      seriesId: 'CES4200000001',
+      title: 'All employees, thousands, retail trade, seasonally adjusted',
+      surveyAbbr: 'CE',
+      seasonal: true,
+      itemName: 'Retail trade',
+      endYear: 2026,
+    },
+    {
+      seriesId: 'CES0000000001',
+      title: 'All employees, thousands, total nonfarm, seasonally adjusted',
+      surveyAbbr: 'CE',
+      seasonal: true,
+      itemName: 'Total nonfarm',
+      endYear: 2026,
+    },
+  ];
+
+  it.each([
+    ['california jobs', 'SMS06000000000000001'],
+    ['nonfarm payrolls california', 'SMS06000000000000001'],
+    ['seattle jobs', 'SMS53426600000000001'],
+    ['retail jobs california', 'SMS06000004200000001'],
+  ])(
+    'leads %j with the place’s SM row, its total nonfarm over the industries it ties (#139)',
+    async (query, leader) => {
+      const svc = await seedAndLoad(JOBS);
+      expect((await ids(svc, search(query)))[0]).toBe(leader);
+    },
+  );
+
+  it.each([
+    ['jobs', 'CES0000000001'],
+    ['nonfarm payrolls', 'CES0000000001'],
+    ['retail jobs', 'CES4200000001'],
+  ])(
+    'keeps the national CE row first for %j, which names no place (characterization)',
+    async (query, leader) => {
+      const svc = await seedAndLoad(JOBS);
+      expect((await ids(svc, search(query)))[0]).toBe(leader);
+    },
+  );
+
+  /** An SM row as its survey titles it, for one of SM's data types. */
+  const SM_DATA_TYPES: Record<string, string> = {
+    '01': 'All Employees, In Thousands',
+    '02': 'Average Weekly Hours of All Employees',
+    '03': 'Average Hourly Earnings of All Employees, In Dollars',
+    '11': 'Average Weekly Earnings of All Employees, In Dollars',
+  };
+  const smOf = (seriesId: string, industry: string, area: string) =>
+    row(
+      seriesId,
+      'SM',
+      `SAE - State and Area Employment, Hours, and Earnings - ${SM_DATA_TYPES[seriesId.slice(-2)]} - ${industry} - ${area}`,
+      area,
+      industry,
+    );
+  /**
+   * Real 0.8.0 rows in SeriesID order, as a harvest writes them. Every title
+   * says "Hours, and Earnings", so a one-word hours or earnings query ties an
+   * area's rows; SM publishes hours and earnings for Total Private (industry
+   * `05000000`), not Total Nonfarm. Total Private employment (data type 01) is
+   * no aggregate. The IP row says "hours" in its item too, and outscores them.
+   */
+  const SEATTLE = 'Seattle-Tacoma-Bellevue, WA';
+  const HOURS_EARNINGS: CatalogSeries[] = [
+    smOf('SMS06000000000000001', 'Total Nonfarm', 'California'),
+    smOf('SMS06000000500000001', 'Total Private', 'California'),
+    smOf('SMS06000002000000001', 'Construction', 'California'),
+    smOf('SMS39000000000000001', 'Total Nonfarm', 'Ohio'),
+    smOf('SMS48000000000000001', 'Total Nonfarm', 'Texas'),
+    smOf('SMS48000002000000001', 'Construction', 'Texas'),
+    smOf('SMS53426600000000001', 'Total Nonfarm', SEATTLE),
+    smOf('SMU06000000000000001', 'Total Nonfarm', 'California'),
+    smOf('SMU06000000500000001', 'Total Private', 'California'),
+    smOf('SMU06000000500000002', 'Total Private', 'California'),
+    smOf('SMU06000000500000003', 'Total Private', 'California'),
+    smOf('SMU06000000500000011', 'Total Private', 'California'),
+    smOf('SMU06000002000000002', 'Construction', 'California'),
+    smOf('SMU06000002000000003', 'Construction', 'California'),
+    smOf('SMU06000002000000011', 'Construction', 'California'),
+    smOf('SMU39000000000000001', 'Total Nonfarm', 'Ohio'),
+    smOf('SMU39000000500000001', 'Total Private', 'Ohio'),
+    smOf('SMU39000000500000002', 'Total Private', 'Ohio'),
+    smOf('SMU39000002000000002', 'Construction', 'Ohio'),
+    smOf('SMU48000000000000001', 'Total Nonfarm', 'Texas'),
+    smOf('SMU48000000500000003', 'Total Private', 'Texas'),
+    smOf('SMU48000002000000003', 'Construction', 'Texas'),
+    smOf('SMU53426600000000001', 'Total Nonfarm', SEATTLE),
+    smOf('SMU53426600500000001', 'Total Private', SEATTLE),
+    smOf('SMU53426600500000002', 'Total Private', SEATTLE),
+    smOf('SMU53426600500000003', 'Total Private', SEATTLE),
+    smOf('SMU53426600500000011', 'Total Private', SEATTLE),
+    smOf('SMU53426600600000001', 'Goods Producing', SEATTLE),
+    smOf('SMU53426603000000001', 'Manufacturing', SEATTLE),
+    smOf('SMU53426604200000001', 'Retail Trade', SEATTLE),
+    {
+      seriesId: 'IPUZN______L200390000',
+      title: 'Annual hours worked (millions of hours) for private nonfarm, Ohio',
+      surveyAbbr: 'IP',
+      seasonal: false,
+      areaName: 'Ohio',
+      itemName: 'Hours worked (Millions of hours)',
+      endYear: 2025,
+    },
+  ];
+  /** State (4–5) and area (6–10), then industry and data type. */
+  const TOTAL_NONFARM = /^SM[SU]\d{7}0{8}01$/;
+  const TOTAL_PRIVATE_HOURS_EARNINGS = /^SM[SU]\d{7}05000000(02|03|11)$/;
+  /** The SM rows of a result, in order. */
+  const smIds = (result: string[]) => result.filter((id) => id.startsWith('SM'));
+
+  it.each<[string, { survey?: string; area: string }, string[]]>([
+    // Both earnings totals say "Earnings" twice; the weekly hours total says it once, as total nonfarm does.
+    ['earnings', { area: 'CA' }, ['SMU06000000500000003', 'SMU06000000500000011']],
+    ['earnings', { survey: 'SM', area: 'TX' }, ['SMU48000000500000003']],
+    ['hours', { area: 'OH' }, ['SMU39000000500000002']],
+    ['hours', { survey: 'SM', area: 'OH' }, ['SMU39000000500000002']],
+  ])(
+    'leads the SM rows of a bare %j (%j) with the area’s Total Private hours or earnings, over its total nonfarm employment (#145)',
+    async (query, filter, leaders) => {
+      const svc = await seedAndLoad(HOURS_EARNINGS);
+      const sm = smIds(await ids(svc, search(query, { ...filter, limit: 50 })));
+      expect(new Set(sm.slice(0, leaders.length))).toEqual(new Set(leaders));
+      expect(sm.some((id) => TOTAL_NONFARM.test(id))).toBe(true);
+    },
+  );
+
+  it('keeps the IP hours row, which matches "hours" in its item too, above the SM rows (characterization)', async () => {
+    const svc = await seedAndLoad(HOURS_EARNINGS);
+    expect((await ids(svc, search('hours', { area: 'OH' })))[0]).toBe('IPUZN______L200390000');
+  });
+
+  it.each<[string, string, string?]>([
+    ['average hourly earnings california', 'SMU06000000500000003'],
+    ['average weekly hours ohio', 'SMU39000000500000002'],
+    ['average hourly earnings', 'SMU06000000500000003', 'CA'],
+  ])(
+    'leads %j with the Total Private row over the industries it ties (#145)',
+    async (query, leader, area) => {
+      const svc = await seedAndLoad(HOURS_EARNINGS);
+      expect((await ids(svc, search(query, area ? { area } : {})))[0]).toBe(leader);
+    },
+  );
+
+  it.each<[string, { survey?: string; area?: string }, string]>([
+    ['jobs', { area: 'CA' }, 'SMS06000000000000001'],
+    ['nonfarm payrolls', { area: 'TX' }, 'SMS48000000000000001'],
+    ['employment', { area: 'CA' }, 'SMS06000000000000001'],
+    ['jobs', { survey: 'SM', area: 'OH' }, 'SMS39000000000000001'],
+    ['california jobs', {}, 'SMS06000000000000001'],
+  ])(
+    'keeps %j (%j) led by total nonfarm employment, its hours and earnings totals behind it (#139, #145)',
+    async (query, filter, leader) => {
+      const svc = await seedAndLoad(HOURS_EARNINGS);
+      const result = await ids(svc, search(query, { ...filter, limit: 50 }));
+      expect(smIds(result)[0]).toBe(leader);
+      // Every Total Private hours or earnings row the query reaches ranks behind the area's total nonfarm.
+      const totals = result.filter((id) => TOTAL_PRIVATE_HOURS_EARNINGS.test(id));
+      expect(totals.length).toBeGreaterThan(0);
+      for (const id of totals) {
+        expect(result.indexOf(id)).toBeGreaterThan(result.indexOf(leader));
+      }
+    },
+  );
+
+  it('leads `total private` (area CA) with Total Private employment: no hours or earnings word lifts its hours and earnings (#145)', async () => {
+    const svc = await seedAndLoad(HOURS_EARNINGS);
+    expect((await ids(svc, search('total private', { area: 'CA' }))).slice(0, 2)).toEqual([
+      'SMS06000000500000001',
+      'SMU06000000500000001',
+    ]);
+  });
+
+  it.each([
+    ['california jobs', 'SMS06000000000000001'],
+    ['seattle jobs', 'SMS53426600000000001'],
+    ['nonfarm payrolls california', 'SMS06000000000000001'],
+  ])(
+    'leads %j with %s and keeps the hours and earnings totals out of its top 5 (#139, #145)',
+    async (query, leader) => {
+      const svc = await seedAndLoad(HOURS_EARNINGS);
+      const top = await ids(svc, search(query, { limit: 5 }));
+      expect(top).toHaveLength(5);
+      expect(top[0]).toBe(leader);
+      expect(top.filter((id) => TOTAL_PRIVATE_HOURS_EARNINGS.test(id))).toEqual([]);
+    },
+  );
+
+  it('ranks a Total Private hours or earnings row as a breakdown for a query naming neither (#145)', async () => {
+    // Every Texas title says "Employees"; the construction row's shorter title leads in candidate order.
+    const svc = await seedAndLoad(HOURS_EARNINGS);
+    const result = await ids(svc, search('employees', { area: 'TX', limit: 50 }));
+    expect(smIds(result).slice(0, 2)).toEqual(['SMS48000000000000001', 'SMU48000000000000001']);
+    expect(result.indexOf('SMU48000002000000003')).toBeGreaterThan(-1);
+    expect(result.indexOf('SMU48000002000000003')).toBeLessThan(
+      result.indexOf('SMU48000000500000003'),
+    );
+  });
+
+  it('lifts the weekly earnings total over total nonfarm for `hourly earnings` (area Seattle) (#145)', async () => {
+    const svc = await seedAndLoad(HOURS_EARNINGS);
+    const sm = smIds(await ids(svc, search('hourly earnings', { area: 'Seattle', limit: 50 })));
+    expect(sm[0]).toBe('SMU53426600500000003');
+    expect(sm.indexOf('SMU53426600500000011')).toBeGreaterThan(-1);
+    expect(sm.indexOf('SMU53426600500000011')).toBeLessThan(sm.indexOf('SMS53426600000000001'));
+  });
+
+  /** The SM hours and earnings aggregate patterns, which a query names by a word starting "hour" or "earning". */
+  const HOURS_EARNINGS_PATTERNS = ['02', '03', '07', '08', '11', '30'].map(
+    (type) => `SM????????05000000${type}`,
+  );
+
+  it.each<[string, { survey?: string; area?: string }, boolean]>([
+    ['unemployment rate', { area: 'CA' }, false],
+    ['employees', { area: 'TX' }, false],
+    ['jobs', { area: 'CA' }, false],
+    ['total private', { area: 'CA' }, false],
+    // A word containing "hours" or starting "earn" without "earning" names neither.
+    ['workhours earn', { area: 'CA' }, false],
+    ['earnings', { area: 'CA' }, true],
+    ['EARNINGS', { area: 'CA' }, true],
+    ['hourly', { area: 'Seattle' }, true],
+    ['hours', { survey: 'SM', area: 'OH' }, true],
+    ['average weekly hours ohio', {}, true],
+  ])(
+    'binds total nonfarm, and the hours and earnings totals only for a word starting "hour" or "earning": %j (%j) → %s (#145)',
+    async (query, filter, named) => {
+      const svc = await seedAndLoad(HOURS_EARNINGS);
+      const { statements } = await preparedStatements(svc);
+      await svc.search(search(query, filter));
+      const params = statements.flatMap(({ all }) => all.mock.calls.flat());
+      expect(params).toContain('SM????????0000000001');
+      expect(HOURS_EARNINGS_PATTERNS.filter((p) => params.includes(p))).toEqual(
+        named ? HOURS_EARNINGS_PATTERNS : [],
+      );
+    },
+  );
+
+  /**
+   * The area's total nonfarm, 1,001 industries' hourly earnings, then its Total
+   * Private hourly earnings, seeded last. Each industry's one-word name gives
+   * it a shorter title, so bm25 fills the 1,000-row pool with them ahead of
+   * the Total Private row: only admission as an aggregate brings it in.
+   */
+  const pastTheBound = () => [
+    smOf('SMU06000000000000001', 'Total Nonfarm', 'California'),
+    ...Array.from({ length: 1001 }, (_, i) =>
+      smOf(`SMU0600000${10_000_000 + i}03`, `Industry${i}`, 'California'),
+    ),
+    smOf('SMU06000000500000003', 'Total Private', 'California'),
+  ];
+
+  it('admits an area’s Total Private earnings past 1,001 tied industry earnings rows, and leads with it (#145)', async () => {
+    // The rescore's aggregate key then lifts it over total nonfarm, which says "Earnings" once.
+    const svc = await seedAndLoad(pastTheBound());
+    const result = await svc.search(search('earnings', { area: 'California', limit: 3 }));
+    expect(result.capped).toBe(true);
+    expect(result.series.map((s) => s.seriesId).slice(0, 2)).toEqual([
+      'SMU06000000500000003',
+      'SMU06000000000000001',
+    ]);
+  });
+
+  it('leaves the Total Private earnings past the bound for a query naming no hours or earnings (#145)', async () => {
+    // Every title says "Employees"; admitted as a breakdown, the Total Private row loses the pool to the industries.
+    const svc = await seedAndLoad(pastTheBound());
+    const result = await svc.search(search('employees', { area: 'California', limit: 2000 }));
+    expect(result.capped).toBe(true);
+    const found = result.series.map((s) => s.seriesId);
+    expect(found[0]).toBe('SMU06000000000000001');
+    expect(found).not.toContain('SMU06000000500000003');
   });
 });
 
@@ -5273,10 +5614,13 @@ describe('BlsCatalogService — ECEC (CM) and ECI (CI) (#86)', () => {
   it('reaches the Seattle CM and CI rows through the area filter', async () => {
     const { svc } = await harvestFrom(CM_CI_FILES);
     const total = await svc.search(searchInput('total compensation', { area: 'Seattle' }));
-    expect(total.series.map((s) => s.seriesId).sort()).toEqual([
-      'CIU20100000000LLA',
-      'CMU20100000000LLD',
-    ]);
+    // The two total-compensation rows lead; the "compensation" alias admits the area's other CM and CI rows behind them (#136).
+    expect(
+      total.series
+        .slice(0, 2)
+        .map((s) => s.seriesId)
+        .sort(),
+    ).toEqual(['CIU20100000000LLA', 'CMU20100000000LLD']);
     const wages = await svc.search(searchInput('wages and salaries', { area: 'seattle' }));
     expect(wages.series.map((s) => s.seriesId).sort()).toEqual([
       'CIU20200000000LLA',
@@ -5987,6 +6331,7 @@ describe('BlsCatalogService.search — concept aliases (#89)', () => {
     'WP',
     'PC',
     'CE',
+    'SM',
     'JT',
     'LN',
     'PR',
@@ -6021,10 +6366,11 @@ describe('BlsCatalogService.search — concept aliases (#89)', () => {
     ['wholesale price', ['PC', 'WP']],
     ['ppi', ['PC', 'WP']],
     ['(ppi)', ['PC', 'WP']],
-    ['jobs', ['CE']],
-    ['job growth', ['CE']],
-    ['payrolls', ['CE']],
-    ['nonfarm', ['CE']],
+    // The employment words name the state and metro survey too (#139); every SM title already says "Earnings".
+    ['jobs', ['CE', 'SM']],
+    ['job growth', ['CE', 'SM']],
+    ['payrolls', ['CE', 'SM']],
+    ['nonfarm', ['CE', 'SM']],
     ['wages', ['CE']],
     ['earnings', ['CE']],
     ['job openings', ['JT']],
@@ -6059,6 +6405,288 @@ describe('BlsCatalogService.search — concept aliases (#89)', () => {
   ])('%j matches no alias inside a word', async (phrase) => {
     const svc = await seedAndLoad(PROBES);
     expect(await boosted(svc, phrase)).toEqual([]);
+  });
+
+  /**
+   * Real 0.8.0 rows whose titles never say the alias phrase that names their
+   * survey ("cpi", "inflation", "ecec", "labor turnover"), so only the alias
+   * reaches them, plus rows of other surveys the words or the area match.
+   */
+  const cu = (seriesId: string, item: string, area: string, place = area) => ({
+    seriesId,
+    title: `${item} in ${place}, all urban consumers, ${seriesId[2] === 'S' ? '' : 'not '}seasonally adjusted`,
+    surveyAbbr: 'CU',
+    seasonal: seriesId[2] === 'S',
+    areaName: area,
+    itemName: item,
+    endYear: 2026,
+  });
+  const US = 'U.S. city average';
+  const SEATTLE = ['Seattle-Tacoma-Bellevue WA', 'Seattle-Tacoma-Bellevue, WA'] as const;
+  const FILTERED: CatalogSeries[] = [
+    cu('CUURS49DSAF1', 'Food', ...SEATTLE),
+    cu('CUURS49DSA0E', 'Energy', ...SEATTLE),
+    cu('CUURS49DSA0', 'All items', ...SEATTLE),
+    cu('CUURS49ASA0', 'All items', 'Los Angeles-Long Beach-Anaheim, CA'),
+    cu('CUUR0000SAF1', 'Food', US),
+    cu('CUUR0000SA0', 'All items', US),
+    cu('CUSR0000SA0', 'All items', US),
+    {
+      seriesId: 'LAUCT536300000000003',
+      title: 'Unemployment Rate: Seattle city, WA (U)',
+      surveyAbbr: 'LA',
+      seasonal: false,
+      areaName: 'Seattle city, WA',
+      endYear: 2026,
+    },
+    // In SeriesID order, as a harvest writes them: every CM row ties for "ecec".
+    {
+      seriesId: 'CMU1010000000000D',
+      title: 'Total compensation cost per hour worked for civilian workers',
+      surveyAbbr: 'CM',
+      seasonal: false,
+      areaName: 'United States (National)',
+      itemName: 'Total compensation',
+      endYear: 2026,
+    },
+    {
+      seriesId: 'CMU1150000000000D',
+      title: 'Health insurance cost per hour worked for civilian workers',
+      surveyAbbr: 'CM',
+      seasonal: false,
+      areaName: 'United States (National)',
+      itemName: 'Health insurance',
+      endYear: 2026,
+    },
+    {
+      seriesId: 'IPUZN______L000060000',
+      title: 'Labor productivity for private nonfarm, California',
+      surveyAbbr: 'IP',
+      seasonal: false,
+      areaName: 'California',
+      endYear: 2025,
+    },
+    {
+      seriesId: 'JTS000000060000000HIL',
+      title: 'JOLTS - Hires - Total nonfarm - California - All size classes - Level - In Thousands',
+      surveyAbbr: 'JT',
+      seasonal: true,
+      areaName: 'California',
+      endYear: 2026,
+    },
+    {
+      seriesId: 'JTS000000000000000JOL',
+      title:
+        'JOLTS - Job openings - Total nonfarm - Total US - All size classes - Level - In Thousands',
+      surveyAbbr: 'JT',
+      seasonal: true,
+      areaName: 'Total US',
+      endYear: 2026,
+    },
+  ];
+  const ids = async (svc: BlsCatalogService, input: Parameters<BlsCatalogService['search']>[0]) =>
+    (await svc.search(input)).series.map((s) => s.seriesId);
+  const SEATTLE_CU = ['CUURS49DSA0', 'CUURS49DSAF1', 'CUURS49DSA0E'];
+
+  it.each<[string, string]>([
+    ['cpi', 'Seattle'],
+    ['inflation', 'Seattle'],
+    ['cpi', 'S49D'],
+    // "rate" also matches the LAUS row; the alias row outscores it.
+    ['inflation rate', 'Seattle'],
+  ])('admits the alias survey’s rows inside area %j for %j (#136)', async (query, area) => {
+    const svc = await seedAndLoad(FILTERED);
+    const result = await ids(svc, search(query, { area }));
+    // The area's All items aggregate leads its items, which follow.
+    expect(result[0]).toBe('CUURS49DSA0');
+    expect(result.slice(0, 3).sort()).toEqual([...SEATTLE_CU].sort());
+  });
+
+  it('admits the alias survey’s rows of the areas a state code selects (#136)', async () => {
+    const svc = await seedAndLoad(FILTERED);
+    expect(await ids(svc, search('cpi', { area: 'CA' }))).toEqual(['CUURS49ASA0']);
+  });
+
+  it('leads an alias query under its survey filter with the headlines, then further rows of the survey (#136)', async () => {
+    const svc = await seedAndLoad(FILTERED);
+    const result = await ids(svc, search('cpi', { survey: 'CU', limit: 20 }));
+    expect(result.slice(0, 2)).toEqual(['CUUR0000SA0', 'CUSR0000SA0']);
+    expect(result.slice(2).sort()).toEqual(
+      ['CUURS49DSA0', 'CUURS49DSAF1', 'CUURS49DSA0E', 'CUURS49ASA0', 'CUUR0000SAF1'].sort(),
+    );
+    // National rows lead the area rows that tie them.
+    expect(result[2]).toBe('CUUR0000SAF1');
+  });
+
+  it.each<[string, { survey?: string; area?: string }, string]>([
+    ['ecec', { survey: 'CM' }, 'CMU1010000000000D'],
+    ['labor turnover', { area: 'CA' }, 'JTS000000060000000HIL'],
+  ])(
+    'leads %j (%j) with %s, a row only the alias reaches (#136)',
+    async (query, filter, leader) => {
+      const svc = await seedAndLoad(FILTERED);
+      expect((await ids(svc, search(query, filter)))[0]).toBe(leader);
+    },
+  );
+
+  it('keeps every filter on the admitted rows (#136, #129)', async () => {
+    const svc = await seedAndLoad(FILTERED);
+    expect(await ids(svc, search('cpi', { survey: 'CU', area: 'Seattle' }))).toHaveLength(3);
+    expect(await ids(svc, search('cpi', { survey: 'CM' }))).toEqual([]);
+    expect(await ids(svc, search('quits rate', { area: US }))).toEqual([]);
+    expect(
+      (
+        await svc.search({
+          ...search('cpi', { survey: 'CU', limit: 20 }),
+          seasonal_adjustment: true,
+        })
+      ).series.map((s) => s.seriesId),
+    ).toEqual(['CUSR0000SA0']);
+  });
+
+  it.each<[string, string[]]>([
+    ['cpi', ['CUUR0000SA0', 'CUSR0000SA0']],
+    ['inflation', ['CUUR0000SA0', 'CUSR0000SA0']],
+    ['labor turnover', ['JTS000000000000000JOL', 'IPUZN______L000060000']],
+  ])(
+    'leaves %j without an area or survey filter to its word matches and headlines: %j (characterization)',
+    async (query, expected) => {
+      const svc = await seedAndLoad(FILTERED);
+      const result = await svc.search(search(query, { limit: 20 }));
+      expect(result.series.map((s) => s.seriesId)).toEqual(expected);
+      expect(result.capped).toBe(false);
+    },
+  );
+
+  it('skips an area longer than any indexed field, alias or not (characterization)', async () => {
+    const svc = await seedAndLoad(FILTERED);
+    const result = await svc.search(search('cpi', { area: 'x'.repeat(60_000) }));
+    expect(result).toMatchObject({ series: [], total: 0, capped: false });
+  });
+
+  /** `count` national CU item rows no "cpi" query matches, then the All items aggregate and a Seattle row. */
+  const manyCu = (count: number) => [
+    ...Array.from({ length: count }, (_, i) =>
+      cu(`CUUR0000X${String(i).padStart(4, '0')}`, `Item ${i}`, US),
+    ),
+    cu('CUURS49DSAF1', 'Food', ...SEATTLE),
+    cu('CUUR0000SA0', 'All items', US),
+  ];
+
+  it('admits at most 1,000 rows, national rows first and the aggregate before them, and reports the cap (#136)', async () => {
+    const svc = await seedAndLoad(manyCu(1000));
+    const result = await svc.search(search('cpi', { survey: 'CU', limit: 2000 }));
+    expect(result.total).toBe(1000);
+    expect(result.capped).toBe(true);
+    const found = result.series.map((s) => s.seriesId);
+    // Seeded last, the aggregate is admitted ahead of the item rows; the Seattle row, behind 1,000 national rows, is not.
+    expect(found[0]).toBe('CUUR0000SA0');
+    expect(found).not.toContain('CUURS49DSAF1');
+  });
+
+  it('reports no cap when the admitted rows stop short of 1,000 (#136)', async () => {
+    const svc = await seedAndLoad(manyCu(997));
+    const result = await svc.search(search('cpi', { survey: 'CU', limit: 2000 }));
+    expect(result.total).toBe(999);
+    expect(result.capped).toBe(false);
+  });
+
+  /** 1,001 Seattle CU item rows, then two national ones: the national rows hold the highest rowids. */
+  const NATIONAL_LAST = ['CUUR0000XN001', 'CUUR0000XN002'];
+  const nationalLast = [
+    ...Array.from({ length: 1001 }, (_, i) =>
+      cu(`CUURS49DX${String(i).padStart(4, '0')}`, `Item ${i}`, ...SEATTLE),
+    ),
+    ...NATIONAL_LAST.map((id, i) => cu(id, `National item ${i}`, US)),
+  ];
+
+  it('keeps the national rows past the bound when they sit behind 1,000 area rows, unless area is set (#136)', async () => {
+    const svc = await seedAndLoad(nationalLast);
+    const unfiltered = await svc.search(search('cpi', { survey: 'CU', limit: 2000 }));
+    expect(unfiltered.capped).toBe(true);
+    expect(unfiltered.total).toBe(1000);
+    // Admitted national first, they lead the rescore's tie on its national key.
+    expect(new Set(unfiltered.series.slice(0, 2).map((s) => s.seriesId))).toEqual(
+      new Set(NATIONAL_LAST),
+    );
+    // Under an area every row title matches, the bound keeps index order: the national rows fall past it.
+    const inArea = await svc.search(
+      search('cpi', { survey: 'CU', area: 'urban consumers', limit: 2000 }),
+    );
+    expect(inArea.capped).toBe(true);
+    expect(inArea.total).toBe(1000);
+    expect(inArea.series.map((s) => s.seriesId)).not.toContain(NATIONAL_LAST[0]);
+    expect(inArea.series.map((s) => s.seriesId)).not.toContain(NATIONAL_LAST[1]);
+  });
+
+  /** The plan steps of each alias-row query `svc` runs from now on, as SQLite explains it on the store. */
+  async function aliasQueryPlans(svc: BlsCatalogService): Promise<() => string[][]> {
+    const { prepare, statements } = await preparedStatements(svc);
+    return () =>
+      statements
+        .filter(({ sql }) =>
+          sql.startsWith('SELECT * FROM bls_catalog WHERE bls_catalog.survey_abbr IN'),
+        )
+        .flatMap(({ sql, all }) =>
+          all.mock.calls.map((params) =>
+            prepare<{ detail: string }>(`EXPLAIN QUERY PLAN ${sql}`)
+              .all(...params)
+              .map((step) => step.detail),
+          ),
+        );
+  }
+  const TEMP_SORT = 'USE TEMP B-TREE FOR ORDER BY';
+
+  it.each<[string, string, string]>([
+    ['jobless', 'LN', 'LNU9'],
+    ['jobs', 'CE', 'CEU9'],
+  ])(
+    'admits %j (survey %j) rows in index order, reading them without a sort (#136)',
+    async (query, survey, prefix) => {
+      /** 1,001 rows of a survey that decodes no area and has no aggregate: both sort keys are constant. */
+      const rows = Array.from({ length: 1001 }, (_, i) => ({
+        seriesId: `${prefix}${String(i).padStart(7, '0')}`,
+        title: `Flow ${i}`,
+        surveyAbbr: survey,
+        seasonal: false,
+        endYear: 2026,
+      }));
+      const svc = await seedAndLoad(rows);
+      const plans = await aliasQueryPlans(svc);
+      const result = await svc.search(search(query, { survey, limit: 2000 }));
+      expect(result.capped).toBe(true);
+      expect(result.series.map((s) => s.seriesId)).toEqual(
+        rows.slice(0, 1000).map((s) => s.seriesId),
+      );
+      const [plan, ...others] = plans();
+      expect(others).toEqual([]);
+      expect(plan).not.toContain(TEMP_SORT);
+    },
+  );
+
+  it('still sorts the admitted rows of a survey whose aggregate key varies (#136)', async () => {
+    const sm = (seriesId: string, industry: string) => ({
+      seriesId,
+      title: `SAE - State and Area Employment, Hours, and Earnings - All Employees, In Thousands - ${industry} - California`,
+      surveyAbbr: 'SM',
+      seasonal: true,
+      areaName: 'California',
+      itemName: industry,
+      endYear: 2026,
+    });
+    const svc = await seedAndLoad([
+      sm('SMS06000002000000001', 'Construction'),
+      sm('SMS06000000000000001', 'Total Nonfarm'),
+    ]);
+    const plans = await aliasQueryPlans(svc);
+    const result = await svc.search(search('jobs', { survey: 'SM', area: 'CA' }));
+    expect(result.series.map((s) => s.seriesId)).toEqual([
+      'SMS06000000000000001',
+      'SMS06000002000000001',
+    ]);
+    const [plan, ...others] = plans();
+    expect(others).toEqual([]);
+    expect(plan).toContain(TEMP_SORT);
   });
 });
 
@@ -6277,6 +6905,123 @@ describe('BlsCatalogService.search — tokens score at word starts (#91)', () =>
     const svc = await seedAndLoad(HEADLINES);
     expect((await idsFor(svc, 'jobs'))[0]).toBe('CES0000000001');
     expect((await idsFor(svc, 'inflation')).slice(0, 2)).toEqual(['CUUR0000SA0', 'CUSR0000SA0']);
+  });
+
+  /** One AP row whose `field` holds `text`, and whose other fields say nothing a query below names. */
+  const holding = (field: 'title' | 'areaName' | 'itemName', text: string): CatalogSeries => ({
+    seriesId: 'TEST_HOLDER',
+    title: field === 'title' ? text : 'Price index',
+    surveyAbbr: 'AP',
+    seasonal: false,
+    ...(field === 'areaName' && { areaName: text }),
+    ...(field === 'itemName' && { itemName: text }),
+  });
+
+  it.each<[string, 'title' | 'areaName' | 'itemName', string]>([
+    ['costs', 'title', 'Total compensation cost per hour worked'],
+    ['hours', 'title', 'Total compensation cost per hour worked'],
+    ['cars', 'title', 'Car and truck rental'],
+    ['jobs', 'title', 'Gross job gains'],
+    ['islands', 'areaName', 'Grand Island, NE'],
+    ['vehicles', 'itemName', 'Motor vehicle parts'],
+  ])('matches %j by its singular, a whole word of the %s %j (#137)', async (query, field, text) => {
+    const svc = await seedAndLoad([holding(field, text)]);
+    expect(await idsFor(svc, query)).toEqual(['TEST_HOLDER']);
+  });
+
+  it.each<[string, string]>([
+    // The singular is a whole word, never a prefix.
+    ['pets', 'Petroleum refineries'],
+    ['hours', 'Average hourly earnings'],
+    ['cars', 'Health care - North Carolina'],
+    ['gains', 'Employment gained'],
+    // Geographic boilerplate and function words are never the singular that counts.
+    ['news', 'New vehicles'],
+    ['parts', 'Part-time workers'],
+    ['states', 'State government'],
+    // Tokens of three characters, and plurals ending in ss, us, or is, keep only their literal form.
+    ['gas', 'Atlanta-Sandy Springs-Roswell, GA'],
+    ['gross', 'Gros Ventre'],
+    ['bonus', 'Bonu payments'],
+    ['basis', 'Basi rate'],
+  ])('never matches %j against the title %j (#137)', async (query, title) => {
+    const svc = await seedAndLoad([holding('title', title)]);
+    expect(await idsFor(svc, query)).toEqual([]);
+  });
+
+  it('scores a row naming the plural as the plural alone would: its singular elsewhere adds nothing (#137)', async () => {
+    // Real 0.8.0 rows; the PC row seeds first and says "goods" in its title, "good" in its item.
+    const svc = await seedAndLoad([
+      {
+        seriesId: 'PCU4249004249001',
+        title:
+          'PPI industry data for Miscellaneous nondurable goods merchant wholesalers-Miscellaneous nondurable good wholesaler services, not seasonally adjusted',
+        surveyAbbr: 'PC',
+        seasonal: false,
+        itemName: 'Miscellaneous nondurable good wholesaler services',
+      },
+      {
+        seriesId: 'CES3200000001',
+        title: 'All employees, thousands, nondurable goods, seasonally adjusted',
+        surveyAbbr: 'CE',
+        seasonal: true,
+        itemName: 'Nondurable goods',
+      },
+    ]);
+    expect(await idsFor(svc, 'nondurable goods')).toEqual(['CES3200000001', 'PCU4249004249001']);
+  });
+
+  it('matches a singular in the headline description toward the headline gate (#137)', async () => {
+    const svc = await seedAndLoad([
+      // "level" is only in the headline's description ("civilian employment level").
+      { seriesId: 'LNS12000000', title: 'All employed persons', surveyAbbr: 'LN', seasonal: true },
+      { seriesId: 'TEST_LEVELS', title: 'All levels', surveyAbbr: 'AP', seasonal: false },
+    ]);
+    // 2 of 2 tokens with the singular, so the +8 lifts the headline over a row matching both in its title.
+    expect(await idsFor(svc, 'levels all')).toEqual(['LNS12000000', 'TEST_LEVELS']);
+  });
+
+  it('leads "employer costs total compensation" with the civilian total, as the singular query does (#137)', async () => {
+    const cm = (seriesId: string, title: string): CatalogSeries => ({
+      seriesId,
+      title,
+      surveyAbbr: 'CM',
+      seasonal: false,
+      areaName: 'United States (National)',
+      itemName: 'Total compensation',
+      endYear: 2026,
+    });
+    // Real 0.8.0 rows: the percentile row says "costs", the total "cost".
+    const svc = await seedAndLoad([
+      cm(
+        'CMU1010000000000N',
+        'Total compensation costs per hour worked at 90th percentile for civilian workers, current dollar',
+      ),
+      cm('CMU1010000000000D', 'Total compensation cost per hour worked for civilian workers'),
+    ]);
+    for (const query of ['employer costs total compensation', 'employer cost total compensation']) {
+      expect((await idsFor(svc, query))[0]).toBe('CMU1010000000000D');
+    }
+  });
+
+  it('admits on the literal word, so rows matching only the singular never crowd an alias row out (#137)', async () => {
+    // 1,001 BD rows match "manufacturing" and "job"; bm25 ranks them all above the CE row.
+    const svc = await seedAndLoad([
+      ...Array.from({ length: 1001 }, (_, i) => ({
+        seriesId: `BDS0000000000${300000 + i}110001LQ5`,
+        title: `Gross job gains - Manufacturing ${i}`,
+        surveyAbbr: 'BD',
+        seasonal: true,
+      })),
+      {
+        seriesId: 'CES3000000001',
+        title: 'All employees, thousands, manufacturing, seasonally adjusted',
+        surveyAbbr: 'CE',
+        seasonal: true,
+        itemName: 'Manufacturing',
+      },
+    ]);
+    expect((await idsFor(svc, 'manufacturing jobs'))[0]).toBe('CES3000000001');
   });
 });
 
@@ -6532,6 +7277,11 @@ describe('BlsCatalogService.search — long and repetitive queries (#92)', () =>
     ['5,000 distinct tokens on one line ending in a break', `${distinct(5_000)}\ny`],
     ['5,000 distinct tokens between line breaks', distinct(5_000, '\r\n')],
     ['one token 5,000 times', 'all '.repeat(5_000)],
+    // Each scored plural adds its singular to the candidate query and the rescore (#137).
+    [
+      '5,000 distinct plural tokens whose singulars match',
+      Array.from({ length: 5_000 }, (_, i) => `w${i + 100}s`).join(' '),
+    ],
   ])(
     'stays bounded in time however many distinct tokens the query holds: %s',
     async (label, query) => {

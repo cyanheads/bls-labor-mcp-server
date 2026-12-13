@@ -90,16 +90,23 @@ const JT_FILES: Record<string, string> = {
   ),
 };
 
+/** The notice for a text area that no decoded area name, title, or SeriesID contains (#141). */
+const NO_AREA_MATCHES =
+  'No series can match the area filter: no indexed area name, title, or SeriesID contains it. Give area as a place name BLS publishes, a USPS state code, or an area code.';
+
 let tmpDir: string;
+/** The files each download serves: `JT_FILES` until a test changes them. */
+let served: Record<string, string>;
 
 beforeEach(async () => {
   tmpDir = await mkdtemp(join(tmpdir(), 'bls-search-harvest-'));
+  served = { ...JT_FILES };
   resetServerConfig();
   vi.stubEnv('BLS_CATALOG_BASE_URL', BASE_URL);
   vi.stubEnv('BLS_CATALOG_DB_PATH', join(tmpDir, 'catalog.db'));
   vi.spyOn(globalThis, 'fetch').mockImplementation((url) => {
     const u = String(url);
-    const body = JT_FILES[u.slice(u.lastIndexOf('/') + 1)];
+    const body = served[u.slice(u.lastIndexOf('/') + 1)];
     return Promise.resolve(
       body === undefined ? new Response('', { status: 404 }) : new Response(body, { status: 200 }),
     );
@@ -177,7 +184,7 @@ describe('bls_search_series over a harvested JOLTS catalog', () => {
     expect(text(result)).toContain('1 series returned');
   });
 
-  it('explains an empty result for a region the survey does not carry', async () => {
+  it('says no series can match a region the index does not carry anywhere (#141)', async () => {
     const result = await runToolContract(
       blsSearchSeriesTool,
       { query: 'job openings', survey: 'JT', area: 'Puerto Rico' },
@@ -186,10 +193,46 @@ describe('bls_search_series over a harvested JOLTS catalog', () => {
 
     const structured = result.structuredContent as { series: unknown[]; notice?: string };
     expect(structured.series).toEqual([]);
-    expect(structured.notice).toBe(
-      'No matching series found. Try removing the survey/area/seasonal filter or broadening the query.',
+    expect(structured.notice).toBe(NO_AREA_MATCHES);
+    expect(text(result)).toContain(NO_AREA_MATCHES);
+  });
+
+  it('lists an area a refresh added among the closest names (#141)', async () => {
+    const search = async () =>
+      (
+        await runToolContract(
+          blsSearchSeriesTool,
+          { query: 'job openings', area: 'Puerto Ricco' },
+          { context: { errors: blsSearchSeriesTool.errors } },
+        )
+      ).structuredContent as { series: unknown[]; notice?: string };
+    expect((await search()).notice).toBe(NO_AREA_MATCHES);
+
+    // The next jt.series and jt.state carry Puerto Rico; the JT harvest's 168-hour TTL lapses.
+    served['jt.series'] = `${JT_FILES['jt.series']}${tsv([
+      'JTS000000720000000JOL         ',
+      'S',
+      '000000',
+      '72',
+      '00000',
+      '00',
+      'JO',
+      'L',
+      ...PERIODS,
+    ])}`;
+    served['jt.state'] = `${JT_FILES['jt.state']}${tsv(['72', 'Puerto Rico', '2', 'T', '60'])}`;
+    vi.useFakeTimers({ toFake: ['Date'], now: Date.now() + 169 * 3_600_000 });
+    try {
+      await getBlsCatalogService().load(1);
+    } finally {
+      vi.useRealTimers();
+    }
+
+    const after = await search();
+    expect(after.series).toEqual([]);
+    expect(after.notice).toBe(
+      'No series can match the area filter: no indexed area name, title, or SeriesID contains it. Closest area names: Puerto Rico.',
     );
-    expect(text(result)).toContain('No matching series found.');
   });
 
   it('rejects a blank query as invalid params', async () => {
