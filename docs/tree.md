@@ -1,6 +1,6 @@
 # bls-labor-mcp-server - Directory Structure
 
-Generated on: 2026-11-15 03:11:19
+Generated on: 2026-12-13 20:12:08
 
 ```text
 bls-labor-mcp-server/
@@ -277,6 +277,7 @@ bls-labor-mcp-server/
 ├── server.json
 ├── tsconfig.build.json
 ├── tsconfig.json
+├── tsconfig.scripts.json
 └── vitest.config.ts
 ```
 

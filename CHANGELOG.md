@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.8.1](changelog/0.8.x/0.8.1.md) — 2026-12-13
+
+bls_search_series names the closest indexed areas when an area matches nothing, keeps concept-alias rows inside survey and area filters, matches plural query words to singular titles, and ranks SM aggregates; truncated BLS downloads hold the mirror checkpoint; opt-in usage reports.
+
 ## [0.8.0](changelog/0.8.x/0.8.0.md) — 2026-11-14 · ⚠️ Breaking
 
 bls_dataframe_query refuses SQL that names a DuckDB metadata view anywhere, aliases included; the catalog streams .series files so OE indexes under Node; survey aggregates outrank their tied breakdowns; SeriesIDs render as code spans; concurrent first stagings share one canvas.
