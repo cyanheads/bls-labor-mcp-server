@@ -87,6 +87,8 @@ await createApp({
   landing: { requireAuth: false },
   // No tool asks the caller for input mid-handler, so nothing needs a session.
   sessionMode: 'stateless',
+  // Sends nothing unless the user sets MCP_USAGE_REPORTING=true.
+  usageReporting: { endpoint: 'https://telemetry.cyanheads.com/v1/reports' },
   tools: [
     blsListSurveysTool,
     blsSearchSeriesTool,

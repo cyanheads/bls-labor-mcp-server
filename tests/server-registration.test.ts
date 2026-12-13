@@ -25,37 +25,55 @@ const CLIENT_SCRIPT = `
     env: process.env,
     stderr: 'pipe',
   });
+  const stderr = [];
+  transport.stderr?.on('data', (chunk) => stderr.push(String(chunk)));
   const client = new Client({ name: 'server-registration-test', version: '1.0.0' });
+  let surface;
   try {
     await client.connect(transport, { timeout: 10000 });
     const tools = await client.listTools();
     const resources = client.getServerCapabilities()?.resources ? await client.listResources() : { resources: [] };
     const skill = resources.resources.find((resource) => resource.uri.includes('bls-labor-guide/SKILL.md'));
     const contents = skill ? await client.readResource({ uri: skill.uri }) : undefined;
-    process.stdout.write(JSON.stringify({
+    if (process.env.TEST_CALL_TOOL) {
+      await client.callTool({ name: process.env.TEST_CALL_TOOL, arguments: {} });
+    }
+    surface = {
       names: tools.tools.map((tool) => tool.name),
       instructions: client.getInstructions(),
       skill: contents?.contents,
-    }));
+    };
   } finally {
     await client.close();
   }
+  process.stdout.write(JSON.stringify({ ...surface, stderr: stderr.join('') }));
+`;
+
+/** Answers every request offline; logs each one when TEST_FETCH_LOG names a file. */
+const OFFLINE_PRELOAD = `
+  import { appendFileSync } from 'node:fs';
+  globalThis.fetch = async (input, init) => {
+    if (process.env.TEST_FETCH_LOG) {
+      const url = input instanceof Request ? input.url : String(input);
+      appendFileSync(process.env.TEST_FETCH_LOG, (init?.method ?? 'GET') + ' ' + url + '\\n');
+    }
+    return new Response('series_id\\tseries_title\\n', { status: 200 });
+  };
 `;
 
 interface RegisteredSurface {
   instructions: string;
   names: string[];
   skill?: { text?: string }[];
+  /** Everything the server wrote to stderr before it exited. */
+  stderr: string;
 }
 
 beforeAll(async () => {
   fixture = await mkdtemp(join(tmpdir(), 'bls-registration-'));
   entry = join(fixture, 'index.mjs');
   preload = join(fixture, 'offline.mjs');
-  await writeFile(
-    preload,
-    "globalThis.fetch = async () => new Response('series_id\\tseries_title\\n', { status: 200 });\n",
-  );
+  await writeFile(preload, OFFLINE_PRELOAD);
   await writeFile(join(fixture, 'package.json'), await readFile(join(root, 'package.json')));
   await symlink(join(root, 'node_modules'), join(fixture, 'node_modules'));
   await cp(join(root, 'skills'), join(fixture, 'skills'), { recursive: true });
@@ -99,6 +117,7 @@ async function launchEnv(extra: Record<string, string> = {}, dotenv?: string) {
         !key.startsWith('BLS_') &&
         !key.startsWith('CANVAS_') &&
         !key.startsWith('MCP_') &&
+        key !== 'DO_NOT_TRACK' &&
         key !== 'NODE_OPTIONS',
     ),
   );
@@ -111,17 +130,18 @@ async function launchEnv(extra: Record<string, string> = {}, dotenv?: string) {
       LOGS_DIR: join(cwd, 'logs'),
       MCP_TRANSPORT_TYPE: 'stdio',
       OTEL_ENABLED: 'false',
+      // A usage report's install ID lands here, never in the user's config directory.
+      XDG_CONFIG_HOME: join(cwd, 'config'),
       ...extra,
     },
   };
 }
 
-async function readRegisteredSurface(
+async function runClient(
   runtime: string,
+  launch: Awaited<ReturnType<typeof launchEnv>>,
   extra: Record<string, string> = {},
-  dotenv?: string,
 ): Promise<RegisteredSurface> {
-  const launch = await launchEnv(extra, dotenv);
   const { stdout } = await execFileAsync('node', ['--input-type=module', '-e', CLIENT_SCRIPT], {
     cwd: root,
     env: {
@@ -130,12 +150,40 @@ async function readRegisteredSurface(
       TEST_PRELOAD: preload,
       TEST_ENTRY: entry,
       TEST_CWD: launch.cwd,
+      ...extra,
     },
     timeout: 15000,
     maxBuffer: 1024 * 1024,
   });
   return JSON.parse(stdout) as RegisteredSurface;
 }
+
+async function readRegisteredSurface(
+  runtime: string,
+  extra: Record<string, string> = {},
+  dotenv?: string,
+): Promise<RegisteredSurface> {
+  return runClient(runtime, await launchEnv(extra, dotenv));
+}
+
+/**
+ * Runs one session that makes a single tool call, so the usage-report window is
+ * not empty, then shuts the server down. Returns every request the server made,
+ * as `METHOD url`, and its stderr.
+ */
+async function runCountedSession(runtime: string, extra: Record<string, string>) {
+  const launch = await launchEnv(extra);
+  const fetchLog = join(launch.cwd, 'fetch.log');
+  await writeFile(fetchLog, '');
+  const session = await runClient(runtime, launch, {
+    TEST_CALL_TOOL: 'bls_list_surveys',
+    TEST_FETCH_LOG: fetchLog,
+  });
+  const requests = (await readFile(fetchLog, 'utf8')).split('\n').filter(Boolean);
+  return { requests, stderr: session.stderr };
+}
+
+const REPORT_REQUEST = 'POST https://telemetry.cyanheads.com/v1/reports';
 
 describe.each(['node', 'bun'])('server registration on %s', (runtime) => {
   const coreTools = ['bls_list_surveys', 'bls_search_series', 'bls_get_latest', 'bls_get_series'];
@@ -195,6 +243,38 @@ describe.each(['node', 'bun'])('server registration on %s', (runtime) => {
     const surface = await readRegisteredSurface(runtime, { CANVAS_PROVIDER_TYPE: 'none' });
     expect(surface.skill?.[0]?.text).toContain('name: bls-labor-guide');
     expect(surface.skill?.[0]?.text).toContain('dataset.name');
+  });
+
+  it('sends no usage report unless MCP_USAGE_REPORTING=true', async () => {
+    const session = await runCountedSession(runtime, {});
+    expect(session.requests).not.toContain(REPORT_REQUEST);
+    expect(session.stderr).not.toContain('Usage reporting');
+  });
+
+  it('sends no usage report under DO_NOT_TRACK even when opted in', async () => {
+    const session = await runCountedSession(runtime, {
+      MCP_USAGE_REPORTING: 'true',
+      DO_NOT_TRACK: '1',
+    });
+    expect(session.requests).not.toContain(REPORT_REQUEST);
+    expect(session.stderr).not.toContain('Usage reporting is on');
+  });
+
+  it('sends the usage report to the project receiver when opted in', async () => {
+    const session = await runCountedSession(runtime, { MCP_USAGE_REPORTING: 'true' });
+    expect(session.stderr).toContain(
+      'Usage reporting is on: a summary of tool calls goes to https://telemetry.cyanheads.com/v1/reports once a day and at shutdown.',
+    );
+    expect(session.requests.filter((request) => request === REPORT_REQUEST)).toHaveLength(1);
+  });
+
+  it('sends the usage report to MCP_USAGE_REPORTING_ENDPOINT when set', async () => {
+    const session = await runCountedSession(runtime, {
+      MCP_USAGE_REPORTING: 'true',
+      MCP_USAGE_REPORTING_ENDPOINT: 'http://127.0.0.1:9/reports',
+    });
+    expect(session.requests).toContain('POST http://127.0.0.1:9/reports');
+    expect(session.requests).not.toContain(REPORT_REQUEST);
   });
 
   it.each(['BLS_DATAFRAME_DROP_ENABLED', 'MCP_HTTP_PORT'])(
