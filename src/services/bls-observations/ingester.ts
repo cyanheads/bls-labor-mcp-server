@@ -14,8 +14,10 @@
  * `Last-Modified` is no newer than the stored checkpoint, past its headers. The
  * checkpoint advances once, on a final empty page after the last survey, and
  * only when the run read every listing and every listed data file: anything
- * unread leaves it where it was, so the next refresh reads that file again. An
- * init never consults the checkpoint, and a resumed init stores none.
+ * unread leaves it where it was, so the next refresh reads that file again. A
+ * body cut short — a data file that ends mid-line, a listing without its closing
+ * tag — is unread. An init never consults the checkpoint, and a resumed init
+ * stores none.
  *
  * Cursor: `{abbrIdx}:{fileIdx}:{rowOffset}` — volatile resume position for an
  * interrupted init, carried on init pages only; `rowOffset` counts the data
@@ -85,11 +87,27 @@ function openFailure(result: Exclude<OpenResult, { kind: 'opened' }>): {
     : { failure: { error: describeError(result.error) }, transient: true };
 }
 
-/** Fetch a small LABSTAT file (a listing, a code table) as text, retrying a transient failure. */
+/**
+ * How a whole body of one kind of LABSTAT file ends. A close-delimited response
+ * (no `Content-Length`, not chunked) that drops mid-transfer resolves with what
+ * arrived rather than rejecting, so its end is the only sign it arrived whole.
+ */
+interface BodyEnd {
+  /** The unread-file error of a body that ends otherwise. */
+  cut: string;
+  isWhole: (text: string) => boolean;
+}
+
+/**
+ * Fetch a small LABSTAT file (a listing, a code table) as text, retrying a
+ * transient failure. A body that does not end as `end` describes was cut short
+ * and is retried like any other failed read.
+ */
 async function fetchText(
   url: string,
   userAgent: string,
   signal: AbortSignal,
+  end?: BodyEnd,
 ): Promise<{ ok: true; text: string } | { ok: false; failure: FetchFailure }> {
   let failure: FetchFailure = {};
   for (let attempt = 1; attempt <= MAX_FETCH_ATTEMPTS; attempt++) {
@@ -104,7 +122,8 @@ async function fetchText(
     try {
       let text = '';
       for await (const chunk of readBody(result.open)) text += chunk;
-      return { ok: true, text };
+      if (!end || end.isWhole(text)) return { ok: true, text };
+      failure = { error: end.cut };
     } catch (err) {
       signal.throwIfAborted();
       failure = { error: describeError(err) };
@@ -144,6 +163,16 @@ function sleep(ms: number, signal: AbortSignal): Promise<void> {
 
 /** Every `href` value in an HTML document; `[^"]*` cannot backtrack, so the scan is linear. */
 const HREF_PATTERN = /href="([^"]*)"/gi;
+
+/**
+ * A directory listing ends with its closing tag, trailing whitespace aside. One
+ * cut short would read as a listing of fewer files than the directory serves,
+ * and the files past the cut would go unread with nothing reported.
+ */
+const LISTING_END: BodyEnd = {
+  cut: 'Listing ends before </html> — a truncated download',
+  isWhole: (text) => text.trimEnd().slice(-'</html>'.length).toLowerCase() === '</html>',
+};
 
 /**
  * Extract a survey's `{abbr}.data.*` file names from its LABSTAT directory
@@ -250,15 +279,15 @@ interface DataFileRead {
 
 /** Whether a data file was read (or skipped as unchanged), and its `Last-Modified`. */
 type DataFileOutcome =
-  | { read: true; lastModified: string | undefined }
-  | { read: false; failure: FetchFailure };
+  { read: true; lastModified: string | undefined } | { read: false; failure: FetchFailure };
 
 /**
  * Stream one data file's rows as pages of {@link PAGE_SIZE}, retrying a
  * transient failure from the row the read began at (the top of the file, or an
  * init's resume row): a retry yields again any pages the failed attempt sent,
- * which upsert by row key. A file without the observation header is unread:
- * nothing in it can be ingested.
+ * which upsert by row key. A body that ends mid-line was cut short and is
+ * retried like one that stalled. A file without the observation header is
+ * unread: nothing in it can be ingested.
  */
 async function* readDataFile(
   url: string,
@@ -296,8 +325,10 @@ async function* readDataFile(
 /**
  * Parse a data file's text as it streams, yielding pages of rows. A full page
  * goes out only once a later row shows the file continues, so the file's last
- * page carries the cursor past it. Returns `false` when the file does not open
- * with the observation header.
+ * page carries the cursor past it. A body that ends mid-line throws before that
+ * last page: no row after the last full page, and no cursor past the file, goes
+ * out from it. Returns `false` when the file does not open with the observation
+ * header.
  */
 async function* pageRows(
   chunks: AsyncIterable<string>,
@@ -339,10 +370,21 @@ async function* pageRows(
   return true;
 }
 
-/** A data file's lines, batched as they stream; a last line without its line break is parsed like the rest. */
+/**
+ * Every LABSTAT data file and code table ends in a line break, so text after the
+ * last one is the fragment of a line in a body cut short. An empty body holds no
+ * fragment; what it lacks is the header. A body cut exactly at a line break
+ * cannot be told from a whole one.
+ */
+const LINE_END: BodyEnd = {
+  cut: 'Body ends mid-line — a truncated download',
+  isWhole: (text) => text === '' || text.endsWith('\n'),
+};
+
+/** A data file's lines, batched as they stream; a body that ends mid-line throws as a failed read ({@link LINE_END}). */
 async function* dataLines(chunks: AsyncIterable<string>): AsyncGenerator<string[]> {
   const tail = yield* lineBatches(chunks);
-  if (tail) yield [tail];
+  if (tail) throw new Error(LINE_END.cut);
 }
 
 // ---------------------------------------------------------------------------
@@ -380,8 +422,9 @@ function parseFootnoteTable(text: string): Map<string, string> | undefined {
  * nothing: the stored copy stays in use and the table is not an unread file — it
  * never holds the checkpoint or changes the exit code. A survey that publishes
  * no table answers 404 and is passed over quietly (EC today); any other failure,
- * or a body without the table's header, is warned about. The caller's
- * cancellation is rethrown.
+ * a body that ends mid-line (retried first, so a cut table never replaces the
+ * stored copy), or a body without the table's header, is warned about. The
+ * caller's cancellation is rethrown.
  */
 export async function syncFootnoteTables(
   opts: IngesterOptions,
@@ -392,7 +435,7 @@ export async function syncFootnoteTables(
   for (const abbr of SURVEY_ABBRS) {
     signal.throwIfAborted();
     const url = `${catalogBaseUrl}/${abbr}/${abbr}.footnote`;
-    const fetched = await fetchText(url, userAgent, signal);
+    const fetched = await fetchText(url, userAgent, signal, LINE_END);
     if (!fetched.ok && fetched.failure.status === 404) continue;
 
     const footnotes = fetched.ok ? parseFootnoteTable(fetched.text) : undefined;
@@ -472,7 +515,7 @@ export async function* observationsSync(
     signal.throwIfAborted();
     const dirUrl = `${catalogBaseUrl}/${abbr}/`;
 
-    const listing = await fetchText(dirUrl, userAgent, signal);
+    const listing = await fetchText(dirUrl, userAgent, signal, LISTING_END);
     if (!listing.ok) {
       unread(abbr, dirUrl, listing.failure);
       continue;

@@ -10,36 +10,41 @@ import { describe, expect, it, vi } from 'vitest';
 import { SURVEY_ABBRS } from '@/services/bls-catalog/bls-catalog-service.js';
 import { observationsSync, syncFootnoteTables } from '@/services/bls-observations/ingester.js';
 import type { SyncGaps } from '@/services/bls-observations/types.js';
-import { type FakeLabstat, fakeLabstat } from './labstat-fake.js';
+import { type FakeLabstat, fakeLabstat, listingHtml } from './labstat-fake.js';
 
 // ---------------------------------------------------------------------------
 // Fixtures
 // ---------------------------------------------------------------------------
 
+/** A file's lines, each ending in a line break, as every LABSTAT file does. */
+function lines(...text: string[]): string {
+  return text.map((line) => `${line}\n`).join('');
+}
+
 /** Minimal tab-delimited data file with three observations. */
-const DATA_FILE_CONTENT = [
+const DATA_FILE_CONTENT = lines(
   'series_id\tyear\tperiod\tvalue\tfootnote_codes',
   'LNS14000000\t2024\tM12\t4.1\t',
   'LNS14000000\t2024\tM11\t4.2\tP',
   'CES0000000001\t2024\tM12\t159367\t',
-].join('\n');
+);
 
 /** Data file mixing the BLS '-' sentinel with a malformed empty-value row. */
-const DATA_FILE_WITH_SENTINEL = [
+const DATA_FILE_WITH_SENTINEL = lines(
   'series_id\tyear\tperiod\tvalue\tfootnote_codes',
   'LNS14000000\t2024\tM12\t4.1\t',
   'LNS14000000\t2024\tM11\t-\t9', // BLS missing-value sentinel — published, stored verbatim
   'LNS14000000\t2024\tM10\t\t', // empty value cell — malformed, skipped
   'LNS14000000\t2024\tM09\t4.3\t',
-].join('\n');
+);
 
 /** Data file missing the footnote_codes column (optional), including a sentinel row. */
-const DATA_FILE_NO_FOOTNOTES = [
+const DATA_FILE_NO_FOOTNOTES = lines(
   'series_id\tyear\tperiod\tvalue',
   'LNS14000000\t2024\tM12\t4.1',
   'LNS14000000\t2024\tM11\t4.2',
   'LNS14000000\t2024\tM10\t-',
-].join('\n');
+);
 
 // ---------------------------------------------------------------------------
 // Mock context builder
@@ -575,15 +580,15 @@ async function drainWithFakeTimers(
   }
 }
 
-/** A data file holding `count` rows of one series, oldest first. */
+/** A data file holding `count` rows of one series, oldest first, in CRLF lines. */
 function dataRows(count: number, seriesId = 'LNS14000000'): string {
-  const lines = ['series_id\tyear\tperiod\tvalue\tfootnote_codes'];
+  const rows = ['series_id\tyear\tperiod\tvalue\tfootnote_codes'];
   for (let i = 0; i < count; i++) {
-    lines.push(
+    rows.push(
       `${seriesId}\t${1900 + Math.floor(i / 12)}\tM${String((i % 12) + 1).padStart(2, '0')}\t${i}\t`,
     );
   }
-  return lines.join('\r\n');
+  return rows.map((row) => `${row}\r\n`).join('');
 }
 
 const CU_URL = 'https://download.bls.gov/pub/time.series/cu/cu.data.1.AllItems';
@@ -592,7 +597,7 @@ const CU_URL = 'https://download.bls.gov/pub/time.series/cu/cu.data.1.AllItems';
 function allSurveys(overrides: FakeLabstat): FakeLabstat {
   const quiet = SURVEY_ABBRS.map((abbr) => [
     abbr,
-    { [`${abbr}.data.1.AllItems`]: { body: 'series_id\tyear\tperiod\tvalue\tfootnote_codes' } },
+    { [`${abbr}.data.1.AllItems`]: { body: 'series_id\tyear\tperiod\tvalue\tfootnote_codes\r\n' } },
   ]);
   return { ...Object.fromEntries(quiet), ...overrides };
 }
@@ -815,6 +820,186 @@ describe('observationsSync — checkpoint and unread files (#117)', () => {
 });
 
 // ---------------------------------------------------------------------------
+// Tests — a body cut short is never read as whole (#138)
+// ---------------------------------------------------------------------------
+
+/**
+ * A close-delimited response (no `Content-Length`, not chunked) that drops
+ * mid-transfer resolves with the partial body under Node and Bun. The fake
+ * ends every body cleanly after `body`, so a body that is a prefix of the whole
+ * file is exactly that cut.
+ */
+describe('observationsSync — a data file cut short is unread (#138)', () => {
+  const HEADER = 'series_id\tyear\tperiod\tvalue\tfootnote_codes';
+  const PUBLISHED = 'Wed, 01 Jan 2025 06:00:00 GMT';
+  const CHECKPOINT = '2025-01-01T06:00:00.000Z';
+  const WHOLE = `${HEADER}\r\nLNS14000000\t2024\tM11\t4.2\t\r\nLNS14000000\t2024\tM12\t4.15\t\r\n`;
+
+  /** Every row yielded, as `period=value`, in order. */
+  const rowValues = (pages: SyncPage[]): string[] =>
+    pages
+      .flatMap((p) => p.records as unknown as Array<{ period: string; value: string }>)
+      .map((r) => `${r.period}=${r.value}`);
+
+  function serveCu(body: string): ReturnType<typeof fakeLabstat> {
+    return stubLabstatFake(
+      allSurveys({ cu: { 'cu.data.1.AllItems': { body, lastModified: PUBLISHED } } }),
+    );
+  }
+
+  it.each([
+    ['in LF lines', WHOLE.replaceAll('\r\n', '\n'), ['M11=4.2', 'M12=4.15']],
+    ['in CRLF lines', WHOLE, ['M11=4.2', 'M12=4.15']],
+    ['as a header-only file ending in its line break', `${HEADER}\r\n`, []],
+    [
+      'cut exactly at a line break, which no rule can tell from a whole file',
+      WHOLE.slice(0, WHOLE.indexOf('M12') - 'LNS14000000\t2024\t'.length),
+      ['M11=4.2'],
+    ],
+  ])('reads a body ending in a line break %s, with the checkpoint', async (_case, body, rows) => {
+    const fake = serveCu(body);
+
+    const { pages, gaps } = await drain(makeCtx());
+
+    expect(fake.requested.filter((u) => u === CU_URL)).toHaveLength(1);
+    expect(rowValues(pages)).toEqual(rows);
+    expect(pages.at(-1)).toEqual({ records: [], checkpoint: CHECKPOINT });
+    expect(gaps.unreadFiles).toEqual([]);
+  });
+
+  it.each([
+    ['inside a value', WHOLE.slice(0, WHOLE.indexOf('4.15') + '4.1'.length)],
+    ["between a row's CR and LF", WHOLE.slice(0, -1)],
+    ['in a header-only file before its line break', HEADER],
+  ])('retries a body cut %s, then holds the checkpoint, storing no row', async (_case, body) => {
+    const fake = serveCu(body);
+    const log = recordingLog();
+
+    const { pages, gaps } = await drainWithFakeTimers(makeCtx(), log);
+
+    expect(fake.requested.filter((u) => u === CU_URL)).toHaveLength(3);
+    expect(rowValues(pages)).toEqual([]);
+    expect(pages.some((p) => p.checkpoint !== undefined)).toBe(false);
+    expect(gaps.unreadFiles).toEqual([
+      { survey: 'cu', url: CU_URL, error: 'Error: Body ends mid-line — a truncated download' },
+    ]);
+    expect(log.warnings.filter((w) => w.includes(`"url":"${CU_URL}"`))).toEqual([
+      expect.stringContaining('LABSTAT file unread; the checkpoint holds until a run reads it'),
+    ]);
+  });
+
+  it('sends no page carrying the init cursor past a file cut after its first full page, on any attempt', async () => {
+    // 5,001 complete rows, then the last row cut inside its value ("…\t500").
+    const whole = dataRows(5_002);
+    serveCu(whole.slice(0, whole.lastIndexOf('5001') + '500'.length));
+
+    const { pages, gaps } = await drainWithFakeTimers(makeCtx());
+
+    // Each attempt yields the one full page a later row proved complete, at its
+    // mid-file cursor; the rows after it never go out, nor does `1:0:0`.
+    expect(pages.map((p) => [p.records.length, p.cursor, p.checkpoint])).toEqual([
+      [5_000, '0:0:5000', undefined],
+      [5_000, '0:0:5000', undefined],
+      [5_000, '0:0:5000', undefined],
+    ]);
+    expect(gaps.unreadFiles).toEqual([
+      { survey: 'cu', url: CU_URL, error: expect.stringContaining('mid-line') },
+    ]);
+  });
+
+  it('reads every row of the file on the next run, once it arrives whole', async () => {
+    const surveys = allSurveys({
+      cu: {
+        'cu.data.1.AllItems': {
+          body: WHOLE.slice(0, WHOLE.indexOf('4.15') + '4.1'.length),
+          lastModified: PUBLISHED,
+        },
+      },
+    });
+    stubLabstatFake(surveys);
+    const cut = await drainWithFakeTimers(makeCtx());
+    expect(cut.gaps.unreadFiles).toHaveLength(1);
+
+    // The cut run stored no checkpoint, so the refresh reads the file again.
+    surveys.cu!['cu.data.1.AllItems']!.body = WHOLE;
+    const { pages, gaps } = await drain(makeCtx({ mode: 'refresh' }));
+
+    expect(rowValues(pages)).toEqual(['M11=4.2', 'M12=4.15']);
+    expect(pages.at(-1)).toEqual({ records: [], checkpoint: CHECKPOINT });
+    expect(gaps.unreadFiles).toEqual([]);
+  });
+});
+
+describe('observationsSync — a directory listing cut short is unread (#138)', () => {
+  const CU_LISTING_URL = 'https://download.bls.gov/pub/time.series/cu/';
+  const FILES = ['cu.data.0.Current', 'cu.data.1.AllItems', 'cu.data.2.Summaries'];
+  const LISTING = listingHtml('cu', FILES);
+  const FIRST_LINK_END = LISTING.indexOf('<br>', LISTING.indexOf(FILES[0]!)) + '<br>'.length;
+
+  /** Serve every survey, cu with `listing` as its directory listing and a data file for each of {@link FILES}. */
+  function serveCuListing(listing: string): ReturnType<typeof fakeLabstat> {
+    return stubLabstatFake(
+      allSurveys({
+        cu: {
+          '': { body: listing },
+          ...Object.fromEntries(
+            FILES.map((name) => [
+              name,
+              { body: DATA_FILE_CONTENT, lastModified: 'Wed, 01 Jan 2025 06:00:00 GMT' },
+            ]),
+          ),
+        },
+      }),
+    );
+  }
+
+  const cuDataRequests = (requested: string[]): string[] =>
+    requested.filter((u) => u.startsWith(CU_LISTING_URL) && u !== CU_LISTING_URL);
+
+  it.each([
+    ['ending in </html>, as download.bls.gov serves it', LISTING],
+    ['with a line break after </html>', `${LISTING}\r\n`],
+    ['closing in upper case', LISTING.replace('</html>', '</HTML>')],
+  ])('reads every data file a listing names %s', async (_case, listing) => {
+    const fake = serveCuListing(listing);
+
+    const { pages, gaps } = await drain(makeCtx());
+
+    expect(cuDataRequests(fake.requested)).toEqual(FILES.map((f) => `${CU_LISTING_URL}${f}`));
+    expect(gaps).toEqual({ surveysWithoutDataFiles: [], unreadFiles: [] });
+    expect(pages.at(-1)).toEqual({ records: [], checkpoint: '2025-01-01T06:00:00.000Z' });
+  });
+
+  it.each([
+    ['cut after its first link', LISTING.slice(0, FIRST_LINK_END)],
+    ['cut inside its closing tag', LISTING.slice(0, -'ml>'.length)],
+    ['with an empty body', ''],
+  ])('retries a listing %s, then reports it unread and reads no file', async (_case, listing) => {
+    const fake = serveCuListing(listing);
+    const log = recordingLog();
+
+    const { pages, gaps } = await drainWithFakeTimers(makeCtx(), log);
+
+    expect(fake.requested.filter((u) => u === CU_LISTING_URL)).toHaveLength(3);
+    expect(cuDataRequests(fake.requested)).toEqual([]);
+    expect(gaps).toEqual({
+      surveysWithoutDataFiles: [],
+      unreadFiles: [
+        {
+          survey: 'cu',
+          url: CU_LISTING_URL,
+          error: 'Listing ends before </html> — a truncated download',
+        },
+      ],
+    });
+    expect(pages.some((p) => p.checkpoint !== undefined)).toBe(false);
+    expect(log.warnings.filter((w) => w.includes(`"url":"${CU_LISTING_URL}"`))).toEqual([
+      expect.stringContaining('LABSTAT file unread; the checkpoint holds until a run reads it'),
+    ]);
+  });
+});
+
+// ---------------------------------------------------------------------------
 // Tests — abort signal
 // ---------------------------------------------------------------------------
 
@@ -961,6 +1146,71 @@ describe('syncFootnoteTables (#118)', () => {
     expect(log.warnings).toEqual([
       expect.stringContaining(`"survey":"cu","url":"${CU_FOOTNOTE_URL}","status":503`),
     ]);
+  });
+
+  describe('a table cut short keeps the stored copy (#138)', () => {
+    const TABLE = 'footnote_code\tfootnote_text\r\n1\tFirst footnote\r\n2\tSecond footnote\r\n';
+    const HEADER_ONLY = 'footnote_code\tfootnote_text';
+
+    it.each([
+      ['in CRLF lines', TABLE],
+      ['in LF lines', TABLE.replaceAll('\r\n', '\n')],
+    ])('saves a table ending in a line break %s, read once', async (_case, body) => {
+      const fake = stubLabstatFake({ cu: { 'cu.footnote': { body } } });
+      const log = recordingLog();
+
+      const saved = await syncTables(log);
+
+      expect(fake.requested.filter((u) => u === CU_FOOTNOTE_URL)).toHaveLength(1);
+      expect(saved.get('cu')).toEqual(
+        new Map([
+          ['1', 'First footnote'],
+          ['2', 'Second footnote'],
+        ]),
+      );
+      expect(log.warnings).toEqual([]);
+    });
+
+    it('saves an empty table from a header-only body ending in its line break', async () => {
+      stubLabstat({ cu: { 'cu.footnote': { body: `${HEADER_ONLY}\n` } } });
+
+      expect((await syncTables()).get('cu')).toEqual(new Map());
+    });
+
+    it('treats an empty body as one without the header, read once, as before', async () => {
+      // No fragment to call cut: it fails the header check, as an empty table always has.
+      const fake = stubLabstatFake({ cu: { 'cu.footnote': { body: '' } } });
+      const log = recordingLog();
+
+      const saved = await syncTables(log);
+
+      expect(fake.requested.filter((u) => u === CU_FOOTNOTE_URL)).toHaveLength(1);
+      expect(saved.has('cu')).toBe(false);
+      expect(log.warnings).toEqual([
+        expect.stringContaining('No footnote_code/footnote_text header line'),
+      ]);
+    });
+
+    it.each([
+      ['inside a row’s text', TABLE.slice(0, TABLE.indexOf('Second') + 'Sec'.length)],
+      ['between a row’s CR and LF', TABLE.slice(0, -1)],
+      ['in a header-only table before its line break', HEADER_ONLY],
+    ])('retries a table cut %s, then warns and saves nothing', async (_case, body) => {
+      const fake = stubLabstatFake({ cu: { 'cu.footnote': { body } } });
+      const log = recordingLog();
+
+      const saved = await syncTablesWithFakeTimers(log);
+
+      expect(fake.requested.filter((u) => u === CU_FOOTNOTE_URL)).toHaveLength(3);
+      expect(saved.has('cu')).toBe(false);
+      expect(log.warnings).toEqual([
+        `LABSTAT footnote table unread; any stored copy stays in use ${JSON.stringify({
+          survey: 'cu',
+          url: CU_FOOTNOTE_URL,
+          error: 'Body ends mid-line — a truncated download',
+        })}`,
+      ]);
+    });
   });
 
   it('warns and saves nothing for a body that is not a footnote table', async () => {

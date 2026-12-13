@@ -133,15 +133,15 @@ describe('runObservationsSubprocess exit logging (#117)', () => {
 // Child entry (#72)
 // ---------------------------------------------------------------------------
 
-/** One survey's worth of LABSTAT rows, including a `-` sentinel row (#58). */
+/** One survey's worth of LABSTAT rows, including a `-` sentinel row (#58), each line ending in a line break. */
 const DATA_FILE = [
-  'series_id\tyear\tperiod\tvalue\tfootnote_codes',
-  'CUUR0000SA0\t2024\tM12\t315.6\t',
-  'CUUR0000SA0\t2024\tM11\t-\t9',
-].join('\n');
+  'series_id\tyear\tperiod\tvalue\tfootnote_codes\n',
+  'CUUR0000SA0\t2024\tM12\t315.6\t\n',
+  'CUUR0000SA0\t2024\tM11\t-\t9\n',
+].join('');
 
 /** A data file's header with no rows. */
-const NO_ROWS = 'series_id\tyear\tperiod\tvalue\tfootnote_codes';
+const NO_ROWS = 'series_id\tyear\tperiod\tvalue\tfootnote_codes\n';
 
 const PUBLISHED = 'Mon, 06 Jan 2025 06:00:00 GMT';
 
@@ -277,7 +277,7 @@ describe('runObservationsChildSync — the child entry (#72)', () => {
 
   describe('the checkpoint advances only after a run reads every listed file (#117)', () => {
     const DB = (): string => join(dir, 'obs.db');
-    const AP_FILE = [NO_ROWS, 'APU0000701111\t2024\tM12\t1.000\t'].join('\n');
+    const AP_FILE = `${NO_ROWS}APU0000701111\t2024\tM12\t1.000\t\n`;
 
     /**
      * CU publishes at noon and AP that evening; on day 2 each adds a row. CU
@@ -287,13 +287,13 @@ describe('runObservationsChildSync — the child entry (#72)', () => {
     function publish(day: 1 | 2): void {
       labstat.cu = {
         'cu.data.1.AllItems': {
-          body: day === 1 ? DATA_FILE : `${DATA_FILE}\nCUUR0000SA0\t2025\tM01\t317.0\t`,
+          body: day === 1 ? DATA_FILE : `${DATA_FILE}CUUR0000SA0\t2025\tM01\t317.0\t\n`,
           lastModified: `${day === 1 ? 'Sun, 01' : 'Mon, 02'} Nov 2026 12:00:00 GMT`,
         },
       };
       labstat.ap = {
         'ap.data.1.AllItems': {
-          body: day === 1 ? AP_FILE : `${AP_FILE}\nAPU0000701111\t2025\tM01\t1.100\t`,
+          body: day === 1 ? AP_FILE : `${AP_FILE}APU0000701111\t2025\tM01\t1.100\t\n`,
           lastModified: `${day === 1 ? 'Sun, 01' : 'Mon, 02'} Nov 2026 18:00:00 GMT`,
         },
       };
@@ -461,7 +461,7 @@ describe('runObservationsChildSync — the child entry (#72)', () => {
       expect(await runObservationsChildSync(['--init'], makeLogger(), never)).toBe(0);
 
       labstat.cu!['cu.data.1.AllItems'] = {
-        body: `${DATA_FILE}\nCUUR0000SA0\t2025\tM01\t317.0\t`,
+        body: `${DATA_FILE}CUUR0000SA0\t2025\tM01\t317.0\t\n`,
         lastModified: 'Mon, 02 Nov 2026 12:00:00 GMT',
       };
       labstat.cu!['cu.footnote']!.status = 403;

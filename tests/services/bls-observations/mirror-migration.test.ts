@@ -147,9 +147,10 @@ describe('observations mirror schema migration (#58)', () => {
 // #124 — files the directory listing newly names
 // ---------------------------------------------------------------------------
 
-const HEADER = 'series_id\tyear\tperiod\tvalue\tfootnote_codes';
-const CU_ROWS = [HEADER, 'CUUR0000SA0\t2026\tM09\t324.4\t'].join('\n');
-const PC_ROWS = [HEADER, 'PCU221122221122\t2026\tM09\t123.4\t'].join('\n');
+/** A data file's header line; every LABSTAT line ends in a line break. */
+const HEADER = 'series_id\tyear\tperiod\tvalue\tfootnote_codes\n';
+const CU_ROWS = `${HEADER}CUUR0000SA0\t2026\tM09\t324.4\t\n`;
+const PC_ROWS = `${HEADER}PCU221122221122\t2026\tM09\t123.4\t\n`;
 
 /** When the PC files `{abbr}.txt`-based discovery never read were last published. */
 const PC_PUBLISHED = 'Thu, 15 Oct 2026 07:30:00 GMT';
