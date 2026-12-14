@@ -399,20 +399,17 @@ function nearWords(word: string, names: AreaNames): [string, number][] {
   return near;
 }
 
-/**
- * The decoded area names closest to an `area` value's `words` (from
- * {@link areaWords}): every word within its allowed edits of some word of
- * the name — exact under 4 characters, 1 edit at 4–7, 2 from 8, a
- * transposition one edit — the name's distance the sum of each word's
- * nearest. Ordered by distance, then fewer words, then name; at most
- * `limit`. Each word costs one pass over the name words of nearby lengths,
- * and the lookup stops at the first word no name holds.
- */
-export function closestAreaNames(words: readonly string[], names: AreaNames, limit = 5): string[] {
+interface WordMatch {
+  near: [string, number][];
+  word: string;
+}
+
+/** Intersect the names matching each word, summing each word's nearest distance. */
+function matchingNames(matches: readonly WordMatch[], names: AreaNames): Map<NameEntry, number> {
   let distances: Map<NameEntry, number> | undefined;
-  for (const word of words) {
+  for (const { near } of matches) {
     const next = new Map<NameEntry, number>();
-    for (const [nameWord, d] of nearWords(word, names)) {
+    for (const [nameWord, d] of near) {
       for (const entry of names.byWord.get(nameWord) ?? []) {
         if (distances && !distances.has(entry)) continue;
         const best = next.get(entry);
@@ -421,9 +418,81 @@ export function closestAreaNames(words: readonly string[], names: AreaNames, lim
     }
     if (distances) for (const [entry, d] of next) next.set(entry, d + (distances.get(entry) ?? 0));
     distances = next;
-    if (distances.size === 0) return [];
+    if (distances.size === 0) break;
   }
-  if (!distances) return [];
+  return distances ?? new Map();
+}
+
+/** Geographic labels and directions can narrow a place, but cannot identify one alone. */
+const AREA_LABELS = new Set([
+  ...KEY_SUFFIXES.flatMap((suffix) => suffix.split(' ')),
+  'borough',
+  'central',
+  'charter',
+  'city',
+  'county',
+  'east',
+  'lma',
+  'metro',
+  'municipio',
+  'new',
+  'north',
+  'parish',
+  'part',
+  'plantation',
+  'south',
+  'state',
+  'town',
+  'township',
+  'unorganized',
+  'village',
+  'west',
+]);
+
+const STATE_NAMES = STATES.map(({ name, usps }) => ({ words: wordsOf(name), usps })).sort(
+  (a, b) => b.words.length - a.words.length,
+);
+const STATE_WORDS = new Set(STATE_NAMES.flatMap(({ words }) => words));
+
+/**
+ * Try a trailing state as a postal constraint (longest first for West Virginia).
+ * Drop words outside the entire vocabulary's edit allowance, plus "metro":
+ * BLS uses that word literally in Utah township names, elsewhere as "metropolitan".
+ */
+function qualifiedNames(matches: readonly WordMatch[], names: AreaNames): Map<NameEntry, number> {
+  const state = STATE_NAMES.find(({ words }) =>
+    words.every((word, i) => matches.at(i - words.length)?.word === word),
+  );
+  const place = state ? matches.slice(0, -state.words.length) : matches;
+  const retained = place.filter(
+    ({ word, near }) =>
+      word !== 'metro' &&
+      (near.length > 0 || BY_USPS.has(word.toUpperCase()) || STATE_WORDS.has(word)),
+  );
+  if (retained.length === matches.length) return new Map();
+  const distinctive = retained.some(
+    ({ near }) =>
+      near.length > 0 && near.every(([word]) => word.length > 2 && !AREA_LABELS.has(word)),
+  );
+  if (!distinctive) return new Map();
+  const distances = matchingNames(retained, names);
+  if (state) {
+    for (const entry of distances.keys()) {
+      if (!statesOf(entry.name).includes(state.usps)) distances.delete(entry);
+    }
+  }
+  return distances;
+}
+
+/**
+ * Match all distinct {@link areaWords} first, relaxing qualifiers only on a
+ * miss. Reuse the same vocabulary scan and edit allowance in both passes.
+ * Order by summed distance, then fewer words, then name, up to `limit`.
+ */
+export function closestAreaNames(words: readonly string[], names: AreaNames, limit = 5): string[] {
+  const matches = words.map((word) => ({ word, near: nearWords(word, names) }));
+  let distances = matchingNames(matches, names);
+  if (!distances.size && words.length > 1) distances = qualifiedNames(matches, names);
   return [...distances]
     .sort(
       ([a, da], [b, db]) =>

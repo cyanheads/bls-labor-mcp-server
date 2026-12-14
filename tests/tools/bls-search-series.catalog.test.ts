@@ -740,6 +740,92 @@ describe('bls_search_series — a place word alone never outranks a real match (
   });
 });
 
+describe('bls_search_series — employment by place (#144, #149)', () => {
+  const payroll = (
+    seriesId: string,
+    areaName: string,
+    itemName = 'Total Nonfarm',
+  ): CatalogSeries => ({
+    seriesId,
+    areaName,
+    itemName,
+    title: `All Employees, In Thousands - ${itemName} - ${areaName}`,
+    surveyAbbr: 'SM',
+    seasonal: true,
+  });
+  const county = (fips: string, areaName: string): CatalogSeries[] =>
+    ['Unemployment Rate', 'Unemployment', 'Employment', 'Labor Force'].map((measure, i) => ({
+      seriesId: `LAUCN${fips}000000000${i + 3}`,
+      areaName,
+      title: `${measure}: ${areaName} (U)`,
+      surveyAbbr: 'LA',
+      seasonal: false,
+    }));
+  beforeAll(() =>
+    startService({}, [
+      ...CE_ROWS,
+      payroll('SMS48000005000000001', 'Texas', 'Information'),
+      payroll('SMS48000000000000001', 'Texas'),
+      payroll('SMS51255000000000001', 'Harrisonburg, VA'),
+      payroll('SMS36287400000000001', 'Kingston, NY'),
+      ...county('13145', 'Harris County, GA'),
+      ...county('48201', 'Harris County, TX'),
+      ...county('48269', 'King County, TX'),
+      ...county('53033', 'King County, WA'),
+      ...county('12086', 'Miami-Dade County, FL'),
+      ...county('42101', 'Philadelphia County/city, PA'),
+      ...county('27137', 'St. Louis County, MN'),
+      ...county('05145', 'White County, AR'),
+    ]),
+  );
+  afterAll(() => stopService());
+
+  it.each([
+    [{ query: 'jobs' }, 'CES0000000001'],
+    [{ query: 'employees texas', survey: 'SM' }, 'SMS48000000000000001'],
+    [{ query: 'harris county jobs', survey: 'SM' }, 'SMS51255000000000001'],
+    [{ query: 'king county jobs', seasonal_adjustment: true }, 'SMS36287400000000001'],
+    [{ query: 'king county unemployment rate', area: 'WA' }, 'LAUCN530330000000003'],
+    [{ query: 'king county employment', area: 'WA' }, 'LAUCN530330000000005'],
+  ] as const)('keeps the leader for %j under the requested filters', async (input, expected) => {
+    const { structured, text } = await call({ ...input, limit: 1 });
+    expect(ids(structured)).toEqual([expected]);
+    expect(text).toContain(expected);
+  });
+
+  it.each([
+    [{ query: 'employees in texas', survey: 'SM' }, 'SMS48000000000000001'],
+    [{ query: 'harris county jobs', area: 'TX' }, 'LAUCN482010000000005'],
+    [{ query: 'king county jobs', area: 'WA' }, 'LAUCN530330000000005'],
+    [{ query: 'jobs in miami-dade county' }, 'LAUCN120860000000005'],
+    [{ query: 'philadelphia county jobs' }, 'LAUCN421010000000005'],
+    [{ query: 'st. louis county jobs' }, 'LAUCN271370000000005'],
+    [{ query: 'white county jobs' }, 'LAUCN051450000000005'],
+  ] as const)(
+    'leads both surfaces with the matching employment series for %j',
+    async (input, expected) => {
+      const { structured, text } = await call({ ...input, limit: 1 });
+      expect(ids(structured)).toEqual([expected]);
+      expect(text).toContain(expected);
+    },
+  );
+
+  it.each([
+    ['harris county jobs', ['LAUCN131450000000005', 'LAUCN482010000000005']],
+    ['king county jobs', ['LAUCN482690000000005', 'LAUCN530330000000005']],
+  ] as const)(
+    'keeps both namesakes ahead of prefix matches across pages for %s',
+    async (query, expected) => {
+      const first = await call({ query, limit: 1 });
+      const second = await call({ query, limit: 1, offset: 1 });
+      expect([...ids(first.structured), ...ids(second.structured)].sort()).toEqual(expected);
+      expect(first.structured.nextOffset).toBe(1);
+      for (const page of [first, second])
+        expect(page.text).toContain(page.structured.series[0]?.seriesId);
+    },
+  );
+});
+
 describe('bls_search_series — currency and the JOLTS aggregate break equal-score ties (#122)', () => {
   /** Real 2026-11-01 rows; the breakdown and the ended twin seed first, leading on candidate order alone. */
   const rows: CatalogSeries[] = [
@@ -1228,6 +1314,11 @@ describe('bls_search_series — an area no series can match (#141)', () => {
   });
   /** Decoded area names from the 2026 LABSTAT files, with the survey that carries each. */
   const rows: CatalogSeries[] = [
+    la('LAUCT494047000000003', 'Kearns metro township, UT'),
+    la('LAUCT494729000000003', 'Magna metro township, UT'),
+    la('LAUCT130400000000003', 'Atlanta city, GA'),
+    la('LAUCT130105200000003', 'Albany city, GA'),
+    la('LAUCT360100000000003', 'Albany city, NY'),
     la('LAUCT391500000000003', 'Cincinnati city, OH'),
     la('LAUMT391714000000003', 'Cincinnati, OH-KY-IN Metropolitan Statistical Area'),
     // Nine words: the most any name here holds.
@@ -1322,6 +1413,17 @@ describe('bls_search_series — an area no series can match (#141)', () => {
     ['Washington D.C.', ['Washington city, DC', 'Washington, DC-MD-VA']],
     ['New Yrok', ['New York', 'New York city, NY', 'New York-Newark-Jersey City, NY-NJ-PA']],
     [
+      'Seattle metro',
+      [
+        'Seattle city, WA',
+        'Seattle-Tacoma-Bellevue, WA',
+        'Seattle-Tacoma-Bellevue, WA Metropolitan Statistical Area',
+      ],
+    ],
+    ['Seattle metro area', ['Seattle-Tacoma-Bellevue, WA Metropolitan Statistical Area']],
+    ['Atlanta, Georgia', ['Atlanta city, GA']],
+    ['Albany, New York', ['Albany city, NY']],
+    [
       'Columbis',
       ['Columbia, MO', 'Columbia, SC', 'Columbus, IN', 'Columbus, OH', 'Columbia County, AR'],
     ],
@@ -1336,7 +1438,7 @@ describe('bls_search_series — an area no series can match (#141)', () => {
     expect(text).toContain('No series returned.');
   });
 
-  it.each(['zzzzzz', 'NYC', 'Philly', '%_%'])(
+  it.each(['zzzzzz', 'NYC', 'Philly', '%_%', 'zzz city', 'Seattle, Georgia', 'Seattle Atlanta'])(
     'says no area matches %j, with no names and no filter advice',
     async (area) => {
       const { structured, text } = await call({ query: 'unemployment rate', area });

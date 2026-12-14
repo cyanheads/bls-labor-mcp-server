@@ -6488,6 +6488,92 @@ describe('BlsCatalogService.search — concept aliases (#89)', () => {
     (await svc.search(input)).series.map((s) => s.seriesId);
   const SEATTLE_CU = ['CUURS49DSA0', 'CUURS49DSAF1', 'CUURS49DSA0E'];
 
+  const costs: [string, string][] = [
+    ['CIS1010000000000I', 'Total compensation for all civilian workers, current dollar index'],
+    ['CIU1010000000000I', 'Total compensation for all civilian workers, current dollar index'],
+    [
+      'CIS1013000000000I',
+      'Total compensation for civilian workers in the manufacturing industry, current dollar index',
+    ],
+    ['ECS30001I', 'ECI (SIC basis, ended 2005) - Benefits - All workers - Civilian - Index number'],
+  ];
+  const prices: [string, string, string?][] = [
+    ['CWSR0000SA0', 'All items'],
+    ['CWUR0000SA0', 'All items'],
+    ['SUUR0000SA0', 'All items'],
+    ['CWURS49DSA0', 'All items', SEATTLE[0]],
+    ['CWURS49DSA0E', 'Energy', SEATTLE[0]],
+    ['CWUR0000SA0L1E', 'All items less food and energy'],
+    ['SUUR0000SA0L1E', 'All items less food and energy'],
+  ];
+  const indexes: CatalogSeries[] = [
+    ...FILTERED,
+    ...costs.map(([seriesId, title]) => ({
+      seriesId,
+      title,
+      surveyAbbr: seriesId.slice(0, 2),
+      seasonal: seriesId[2] === 'S',
+    })),
+    cu('CUUR0000SEFW03', 'Wine at home', US),
+    ...prices.map(([seriesId, item, area = US]) => {
+      const population = seriesId.startsWith('CW')
+        ? 'urban wage earners and clerical workers'
+        : 'all urban consumers, chained';
+      return {
+        ...cu(seriesId, item, area),
+        title: `${item} in ${area}, ${population}, ${seriesId[2] === 'S' ? '' : 'not '}seasonally adjusted`,
+        surveyAbbr: seriesId.slice(0, 2),
+      };
+    }),
+  ];
+
+  it.each([
+    ['eci manufacturing', undefined, 'CIS1013000000000I'],
+    ['eci', 'EC', 'ECS30001I'],
+    ['cpi', undefined, 'CUUR0000SA0'],
+    ['cpi-u', undefined, 'CUUR0000SA0'],
+    ['seattle cpi energy', undefined, 'CUURS49DSA0E'],
+  ] as const)(
+    'keeps the %j leader under %j (characterization)',
+    async (query, survey, expected) => {
+      const svc = await seedAndLoad(indexes);
+      expect((await ids(svc, search(query, survey ? { survey } : {})))[0]).toBe(expected);
+    },
+  );
+
+  it.each([
+    [search('ECEC'), 'CMU1010000000000D'],
+    [search('ECI'), 'CIS1010000000000I'],
+    [{ ...search('eci'), seasonal_adjustment: false }, 'CIU1010000000000I'],
+    [search('cpi', { survey: 'CW' }), 'CWUR0000SA0'],
+    [search('inflation', { survey: 'CW', area: 'Seattle' }), 'CWURS49DSA0'],
+    [search('cpi', { survey: 'SU' }), 'SUUR0000SA0'],
+    [search('inflation', { survey: 'SU' }), 'SUUR0000SA0'],
+    [search('CPI-W'), 'CWUR0000SA0'],
+    [{ ...search('cpi-w'), seasonal_adjustment: true }, 'CWSR0000SA0'],
+    [search('Seattle (CPI-W)'), 'CWURS49DSA0'],
+    [search('Seattle CPI-W energy'), 'CWURS49DSA0E'],
+    [search('C-CPI-U'), 'SUUR0000SA0'],
+    [search('core cpi-w'), 'CWUR0000SA0L1E'],
+    [search('core inflation', { survey: 'SU' }), 'SUUR0000SA0L1E'],
+  ] as const)('leads %j with %s (#142, #143)', async (input, expected) => {
+    const svc = await seedAndLoad(indexes);
+    expect((await ids(svc, input))[0]).toBe(expected);
+  });
+
+  it('admits only the named totals without filters, retaining history and honoring seasonal filters', async () => {
+    const svc = await seedAndLoad(indexes);
+    expect(await ids(svc, search('eci'))).toEqual([
+      'CIS1010000000000I',
+      'CIU1010000000000I',
+      'ECS30001I',
+    ]);
+    expect(await ids(svc, search('cpi-w'))).toEqual(['CWUR0000SA0', 'CWSR0000SA0']);
+    expect(await ids(svc, { ...search('ecec'), seasonal_adjustment: true })).toEqual([]);
+    expect(await ids(svc, search('cpi-w', { survey: 'CU' }))).toEqual([]);
+    expect(await ids(svc, search('cpi', { survey: 'SU', area: 'Seattle' }))).toEqual([]);
+  });
+
   it.each<[string, string]>([
     ['cpi', 'Seattle'],
     ['inflation', 'Seattle'],
@@ -6691,6 +6777,16 @@ describe('BlsCatalogService.search — concept aliases (#89)', () => {
 });
 
 describe('conceptAliasSurveys (#89)', () => {
+  it.each([
+    ['cpi-w', 'CW'],
+    ['c-cpi-u', 'SU'],
+    ['cpi-weekly', 'CU'],
+    ['cpi-wé', 'CU'],
+    ['c-cpi-urban', 'CU'],
+  ] as const)('resolves only whole CPI designations in %j', (query, survey) => {
+    expect([...conceptAliasSurveys(query)]).toEqual([survey]);
+  });
+
   it('matches alias phrases at word starts, a stem phrase completing inside its word', () => {
     expect([...conceptAliasSurveys('job vacancies')]).toEqual(['JT']);
     expect([...conceptAliasSurveys('ppi')].sort()).toEqual(['PC', 'WP']);
@@ -6707,6 +6803,9 @@ describe('conceptAliasSurveys (#89)', () => {
     'labor force ',
     'semi-',
     'semi ',
+    'c-cpi-u ',
+    'cpi-w cpi-u ',
+    'c-cpi-urban cpi-weekly ',
     'employ',
     'p',
     'a',
@@ -7025,6 +7124,119 @@ describe('BlsCatalogService.search — tokens score at word starts (#91)', () =>
   });
 });
 
+describe('BlsCatalogService.search — literal plural ties (#147)', () => {
+  const rows: CatalogSeries[] = [
+    {
+      seriesId: 'CES6562200001',
+      title: 'All employees, thousands, hospitals, seasonally adjusted',
+      surveyAbbr: 'CE',
+      seasonal: true,
+      itemName: 'Hospitals',
+    },
+    {
+      seriesId: 'WPU512101013',
+      title:
+        'PPI Commodity data for Health care services-Hospital inpatient care, specialty hospitals, not seasonally adjusted',
+      surveyAbbr: 'WP',
+      seasonal: false,
+      itemName: 'Hospital inpatient care, specialty hospitals',
+    },
+    {
+      seriesId: 'WPS063',
+      title:
+        'PPI Commodity data for Chemicals and allied products-Drugs and pharmaceuticals, seasonally adjusted',
+      surveyAbbr: 'WP',
+      seasonal: true,
+      itemName: 'Drugs and pharmaceuticals',
+    },
+    {
+      seriesId: 'PCU456110456110A1',
+      title:
+        'PPI industry data for Pharmacies and drug retailers-Retailing of prescription drugs, not seasonally adjusted',
+      surveyAbbr: 'PC',
+      seasonal: false,
+      itemName: 'Retailing of prescription drugs',
+    },
+  ];
+  const mixed = [
+    { seriesId: 'AP001', title: 'Hospitals and clinics', surveyAbbr: 'AP', seasonal: false },
+    { seriesId: 'AP002', title: 'Hospital care', surveyAbbr: 'AP', seasonal: false },
+    {
+      seriesId: 'AP003',
+      title: 'Hospital care costs in specialty hospitals',
+      surveyAbbr: 'AP',
+      seasonal: false,
+    },
+  ];
+
+  it('retains the expanded pool under the cap, including the row with both forms', async () => {
+    const svc = await seedAndLoad([
+      ...rows,
+      ...Array.from({ length: 999 }, (_, i) => ({
+        seriesId: `D${i}`,
+        title: 'Employment at local hospitals in the country',
+        itemName: 'Hospitals',
+        surveyAbbr: 'CE',
+        seasonal: true,
+      })),
+    ]);
+    const result = await svc.search(search('hospitals', { limit: 1000 }));
+    expect(result.total).toBe(1000);
+    expect(result.capped).toBe(true);
+    expect(result.series.map((s) => s.seriesId).sort()).toEqual(
+      ['CES6562200001', 'WPU512101013', ...Array.from({ length: 998 }, (_, i) => `D${i}`)].sort(),
+    );
+    expect((await svc.search(search('hospitals', { offset: 1000 }))).series).toEqual([]);
+  });
+
+  it('keeps the singular-only slot in a partial tie and gives all-words admission priority', async () => {
+    const svc = await seedAndLoad(mixed);
+    expect(
+      (await svc.search(search('hospitals pay', { offset: 1, limit: 1 }))).series[0]?.seriesId,
+    ).toBe('AP002');
+    expect((await svc.search(search('hospitals', { offset: 2 }))).series[0]?.seriesId).toBe(
+      'AP002',
+    );
+  });
+
+  it.each([false, true])(
+    'orders tied literals by unexpanded bm25 (reversed %s)',
+    async (reverse) => {
+      const svc = await seedAndLoad(reverse ? rows.toReversed() : rows);
+      for (const [query, first, second] of [
+        ['hospitals', 'CES6562200001', 'WPU512101013'],
+        ['drugs', 'WPS063', 'PCU456110456110A1'],
+      ] as const) {
+        const page = async (offset: number) =>
+          (await svc.search(search(query, { limit: 1, offset }))).series[0]?.seriesId;
+        expect(await page(0)).toBe(first);
+        expect(await page(1)).toBe(second);
+      }
+    },
+  );
+
+  it('moves partial literal matches around the singular-only result', async () => {
+    const svc = await seedAndLoad(mixed);
+    const result = await svc.search(search('hospitals pay'));
+    expect(result.series.map((s) => s.seriesId)).toEqual(['AP001', 'AP002', 'AP003']);
+  });
+
+  it('keeps the slot of a literal plural relying on another token’s singular', async () => {
+    const svc = await seedAndLoad([
+      { seriesId: 'AP001', title: 'Hospitals and clinics', surveyAbbr: 'AP', seasonal: false },
+      { seriesId: 'AP002', title: 'Hospitals hospital clinic', surveyAbbr: 'AP', seasonal: false },
+      {
+        seriesId: 'AP003',
+        title: 'Hospital care in specialty hospitals and clinics',
+        surveyAbbr: 'AP',
+        seasonal: false,
+      },
+    ]);
+    const result = await svc.search(search('hospitals clinics pay'));
+    expect(result.series.map((s) => s.seriesId)).toEqual(['AP002', 'AP001', 'AP003']);
+  });
+});
+
 describe('BlsCatalogService.search — the PPI headline is Final demand (#125)', () => {
   const ppi = (seriesId: string, subject: string, item: string): CatalogSeries => ({
     seriesId,
@@ -7105,6 +7317,117 @@ describe('startsWord (#91)', () => {
 // ---------------------------------------------------------------------------
 // Long and repetitive queries stay bounded (#92)
 // ---------------------------------------------------------------------------
+
+describe('BlsCatalogService.search — function words in mixed queries (#144)', () => {
+  it('retains a lone prefix, a literal per, and SeriesID fragments', async () => {
+    const svc = await seedAndLoad([
+      { seriesId: 'ZZ001', title: 'Information', surveyAbbr: 'AP', seasonal: false },
+      { seriesId: 'ZZ002', title: 'Bacon, sliced, per pound', surveyAbbr: 'AP', seasonal: false },
+      { seriesId: 'ZZ003', title: 'Bacon, sliced, pound', surveyAbbr: 'AP', seasonal: false },
+      { seriesId: 'ZZIN004', title: 'Wheat', surveyAbbr: 'AP', seasonal: false },
+      { seriesId: 'ZZ005', title: 'Wheat', surveyAbbr: 'AP', seasonal: false },
+    ]);
+    expect((await svc.search(search('in'))).series[0]?.seriesId).toBe('ZZ001');
+    expect((await svc.search(search('bacon per pound'))).series[0]?.seriesId).toBe('ZZ002');
+    expect((await svc.search(search('wheat in'))).series[0]?.seriesId).toBe('ZZIN004');
+    expect((await svc.search(search('ZZIN004'))).series[0]?.seriesId).toBe('ZZIN004');
+  });
+
+  it('excludes prefix-only hits before the candidate cap, leaving ID prefixes searchable', async () => {
+    const svc = await seedAndLoad([
+      ...Array.from({ length: 1001 }, (_, i) => ({
+        seriesId: `ZZ${i}`,
+        title: 'Information',
+        surveyAbbr: 'AP',
+        seasonal: false,
+      })),
+      { seriesId: 'IN001', title: 'Wheat', surveyAbbr: 'AP', seasonal: false },
+    ]);
+    const result = await svc.search(search('zzzz in'));
+    expect(result.capped).toBe(false);
+    expect(result.series.map((s) => s.seriesId)).toEqual(['IN001']);
+  });
+
+  it.each([
+    'a',
+    'an',
+    'and',
+    'at',
+    'by',
+    'for',
+    'in',
+    'less',
+    'of',
+    'on',
+    'or',
+    'per',
+    'the',
+    'to',
+    'with',
+  ])('keeps %s whole in phrase, title, area and item scores', async (word) => {
+    const svc = await seedAndLoad([
+      {
+        seriesId: 'ZZ001',
+        title: `Wheat ${word}x`,
+        itemName: `${word}x`,
+        areaName: `${word}x`,
+        surveyAbbr: 'AP',
+        seasonal: false,
+      },
+      { seriesId: 'ZZ002', title: `Wheat - ${word}`, surveyAbbr: 'AP', seasonal: false },
+    ]);
+    expect((await svc.search(search(`wheat ${word}`))).series.map((s) => s.seriesId)).toEqual([
+      'ZZ002',
+      'ZZ001',
+    ]);
+  });
+});
+
+describe('BlsCatalogService.search — county employment (#149)', () => {
+  it('admits the named county ahead of a full window of prefix-only matches', async () => {
+    const svc = await seedAndLoad([
+      ...Array.from({ length: 1001 }, (_, i) => ({
+        seriesId: `SM${i}`,
+        title: 'Harrison County',
+        areaName: 'Harrison County, TX',
+        surveyAbbr: 'SM',
+        seasonal: false,
+      })),
+      {
+        seriesId: 'LAUCN482010000000005',
+        title: 'Employment: Harris County, TX (U)',
+        areaName: 'Harris County, TX',
+        surveyAbbr: 'LA',
+        seasonal: false,
+      },
+    ]);
+    const result = await svc.search(search('harris county jobs'));
+    expect(result.capped).toBe(true);
+    expect(result.series[0]?.seriesId).toBe('LAUCN482010000000005');
+    expect(result.total).toBe(1000);
+  });
+
+  it('leaves partial names and noncounty areas out of the jobs alias', async () => {
+    const svc = await seedAndLoad([
+      {
+        seriesId: 'LAUCN120860000000005',
+        title: 'Employment: Miami-Dade County, FL (U)',
+        areaName: 'Miami-Dade County, FL',
+        surveyAbbr: 'LA',
+        seasonal: false,
+      },
+      {
+        seriesId: 'LAUMT060000000000005',
+        title: 'Employment: Dade County, FL Metropolitan Statistical Area (U)',
+        areaName: 'Dade County, FL Metropolitan Statistical Area',
+        surveyAbbr: 'LA',
+        seasonal: false,
+      },
+      { seriesId: 'ZZ001', title: 'Dade County jobs', surveyAbbr: 'AP', seasonal: false },
+    ]);
+    expect((await svc.search(search('dade county jobs'))).series[0]?.seriesId).toBe('ZZ001');
+  });
+});
 
 describe('BlsCatalogService.search — token modes (#95)', () => {
   it.each(['ats', 'á', '𐐀'])(

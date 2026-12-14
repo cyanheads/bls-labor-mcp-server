@@ -293,6 +293,19 @@ describe('indexAreaNames and closestAreaNames (#141)', () => {
     expect(indexAreaNames([]).maxWords).toBe(0);
   });
 
+  it('prefers a complete match even when a word also serves as a qualifier or state', () => {
+    const names = indexAreaNames([
+      'Magna metro township, UT',
+      'Magna, UT',
+      'Seattle city, WA',
+      'Balance of Washington, state less Seattle-Tacoma-Bellevue MSA',
+    ]);
+    expect(closest('Magna metro', names)).toEqual(['Magna metro township, UT']);
+    expect(closest('Seattle Washington', names)).toEqual([
+      'Balance of Washington, state less Seattle-Tacoma-Bellevue MSA',
+    ]);
+  });
+
   it.each([
     ['Texsa', ['Texas', 'Texas County, MO']],
     ['Tuscon', ['Tucson, AZ']],
@@ -309,6 +322,10 @@ describe('indexAreaNames and closestAreaNames (#141)', () => {
     ['New Yrok', ['New York', 'New York city, NY']],
     ['Washington D.C.', ['Washington city, DC', 'Washington, DC-MD-VA']],
     ['Seattl WA', ['Seattle city, WA']],
+    ['Seattle metro', ['Seattle city, WA']],
+    ['Seattl hinterlands', ['Seattle city, WA']],
+    ['Phoenix metropolitan', ['Phoenix-Mesa-Chandler, AZ Metropolitan Statistical Area']],
+    ['Pittsbrug metro', ['Pittsburg County, OK', 'Pittsburgh, PA']],
     ['Mayagüez', ['Mayaguez, PR']],
     ['US city average', ['U.S. city average']],
     // One edit from `pittsburg`, two from `pittsburgh`.
@@ -321,7 +338,15 @@ describe('indexAreaNames and closestAreaNames (#141)', () => {
     ['NYC', 'a word under 4 characters must match exactly'],
     ['Philly', 'two edits of a 6-character word'],
     ['Seatel', 'two edits of a 6-character word'],
-    ['Seattle metro', 'one word no name holds'],
+    ['Seattle Phoenix', 'two known places with no shared name'],
+    ['Seattle Pheonix metro', 'a known place within its edit allowance'],
+    ['Seattle, Georgia', 'a conflicting state even when absent from the index'],
+    ['Seattle GA', 'a conflicting state code even when absent from the index'],
+    ['zzz city', 'only an area type remains'],
+    ['zzz county', 'only a county label remains'],
+    ['zzz WA', 'only a postal code remains'],
+    ['zzz Washington', 'only a state remains'],
+    ['zzz statistical area', 'only a suffix remains'],
     ['%_%', 'no words'],
   ])('lists nothing for %j: %s', (area) => {
     expect(closest(area)).toEqual([]);
@@ -345,6 +370,20 @@ describe('indexAreaNames and closestAreaNames (#141)', () => {
     ])('%j → %j', (area, expected) => {
       expect(closest(area, names)).toEqual(expected);
     });
+  });
+
+  it('requires the longest trailing state and honors a multi-state area’s part (#148)', () => {
+    const names = indexAreaNames([
+      'Charleston city, WV',
+      'Charleston city, SC',
+      'Cincinnati, OH-KY-IN Metropolitan Statistical Area',
+      'Cincinnati, OH-KY-IN Metropolitan Statistical Area, KY part',
+    ]);
+    expect(closest('Charleston West Virginia', names)).toEqual(['Charleston city, WV']);
+    expect(closest('Charleston, Virginia', names)).toEqual([]);
+    expect(closest('Cincinatti metro Ohio', names)).toEqual([
+      'Cincinnati, OH-KY-IN Metropolitan Statistical Area',
+    ]);
   });
 
   it('orders by summed distance, then fewer words, then name, and lists at most five', () => {

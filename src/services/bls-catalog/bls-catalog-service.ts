@@ -422,7 +422,7 @@ interface CoreMeasure {
  * Without an alias, `core` is an ordinary word.
  */
 const CORE_MEASURES: readonly CoreMeasure[] = [
-  { survey: 'CU', items: ['All items less food and energy'] },
+  ...['CU', 'CW', 'SU'].map((survey) => ({ survey, items: ['All items less food and energy'] })),
   {
     survey: 'WP',
     items: [
@@ -438,19 +438,45 @@ interface FiredAlias {
   surveys: readonly string[];
 }
 
-/** The concept aliases the lowercased `query` names. One linear scan per alias phrase over caller text. */
-function firedAliases(query: string): FiredAlias[] {
+/** Additional national headlines only for the queries that name them. */
+const ACRONYM_HEADLINES = new Map([
+  ['ecec', ['CMU1010000000000D']],
+  ['eci', ['CIS1010000000000I', 'CIU1010000000000I']],
+]);
+
+/**
+ * A complete CPI designation names its survey and contributes one CPI token.
+ * Its letters alone would match unrelated prefixes such as "Wine" (#143).
+ * Generic CPI vocabulary defaults to CU unless the filter names another CPI.
+ */
+function firedAliases(query: string, surveyFilter?: string) {
+  const designated = new Set<string>();
+  const tokenQuery = query.replace(
+    /(?<![\p{L}\p{N}\p{M}_])(?:c-cpi-u|cpi-[uw])(?![\p{L}\p{N}\p{M}_])/gu,
+    (name) => {
+      designated.add(name === 'c-cpi-u' ? 'SU' : name === 'cpi-w' ? 'CW' : 'CU');
+      return 'cpi';
+    },
+  );
   const fired: FiredAlias[] = [];
   for (const { phrases, surveys } of CONCEPT_ALIASES) {
     const named = phrases.filter((p) => startsWord(query, p));
-    if (named.length > 0) fired.push({ phrases: named, surveys });
+    if (!named.length) continue;
+    if (surveys.includes('CU')) {
+      if (!designated.size) {
+        designated.add(surveyFilter === 'CW' || surveyFilter === 'SU' ? surveyFilter : 'CU');
+      }
+      fired.push({ phrases: named, surveys: [...designated] });
+    } else {
+      fired.push({ phrases: named, surveys });
+    }
   }
-  return fired;
+  return { fired, tokenQuery, cpiSurveys: designated };
 }
 
 /** Survey codes whose concept aliases the lowercased `query` names. */
 export function conceptAliasSurveys(query: string): Set<string> {
-  return new Set(firedAliases(query).flatMap((a) => a.surveys));
+  return new Set(firedAliases(query).fired.flatMap((a) => a.surveys));
 }
 
 /**
@@ -837,14 +863,37 @@ function namedAreas(
 }
 
 /**
+ * LAUS county employment can answer "jobs" only for a fully named county.
+ * Look up the query's words in the name index so short names, demographic
+ * labels and hyphenated names work without relaxing general place matching.
+ */
+function jobCounties(names: AreaNames, words: ReadonlySet<string>): Set<string> {
+  const counties = new Set<string>();
+  if (!words.has('jobs') || !words.has('county')) return counties;
+  for (const word of words) {
+    if (word === 'county' || word === 'jobs') continue;
+    for (const { name, lower } of names.byWord.get(word) ?? []) {
+      const end = lower.indexOf(' county');
+      if (end > 0 && areaWords(lower.slice(0, end)).every((w) => words.has(w))) counties.add(name);
+    }
+  }
+  return counties;
+}
+
+/**
  * The FTS condition a candidate must meet to match every required query word:
  * an `AND` of the words its survey's alias does not cover, `''` when the alias
  * covers them all. Without `surveys` it applies to every other survey.
  */
 interface AllWordsMatch {
+  /** Restrict the LA jobs alias to county employment (measure 05) in these areas. */
+  counties?: ReadonlySet<string>;
   match: string;
   surveys?: readonly string[];
 }
+
+/** FTS admission order before the rescore. */
+type FtsCandidate = MirrorRow & { rowid: number; admission: number; relevance: number };
 
 /** A scored candidate and its rank keys; every key but `score` and `words` is 0 or 1. */
 interface RankedSeries {
@@ -857,6 +906,63 @@ interface RankedSeries {
   score: number;
   /** Required query words the row matches, in its own text or through its survey's concept alias. */
   words: number;
+}
+
+/** Exact IDs lead. A headline boost never outranks a row matching more required words. */
+function compareSeries(a: RankedSeries, b: RankedSeries): number {
+  return (
+    b.exact - a.exact ||
+    b.words - a.words ||
+    b.place - a.place ||
+    b.score - a.score ||
+    b.current - a.current ||
+    b.national - a.national ||
+    b.aggregate - a.aggregate
+  );
+}
+
+/**
+ * Resolve ties in the literal plural slots alone. A conditional comparator
+ * would be non-transitive when a singular-only row sits between two literals.
+ */
+function resolvePluralTies(
+  db: SqliteHandle,
+  scored: RankedSeries[],
+  pluralRows: ReadonlyMap<string, FtsCandidate>,
+  literalMatch: string,
+  bothForms: readonly number[],
+): void {
+  /**
+   * Only dual-form rows have extra bm25 credit. The cap still applies to
+   * the expanded query. One range cursor scores just their rowids: unary
+   * + keeps SQLite from restarting MATCH and its prefix lookup per id.
+   */
+  const literalScores = db
+    .prepare<{ rowid: number; relevance: number }>(
+      `SELECT rowid, bm25(${CATALOG_FTS}) AS relevance FROM ${CATALOG_FTS}
+       WHERE ${CATALOG_FTS} MATCH ? AND rowid BETWEEN ? AND ?
+       AND +rowid IN (SELECT value FROM json_each(?))`,
+    )
+    .all(literalMatch, Math.min(...bothForms), Math.max(...bothForms), JSON.stringify(bothForms));
+  const scores = new Map(literalScores.map((r) => [r.rowid, r.relevance]));
+
+  const slots: number[] = [];
+  const literals = [];
+  for (const [slot, ranked] of scored.entries()) {
+    const row = pluralRows.get(ranked.s.seriesId);
+    if (!row) continue;
+    slots.push(slot);
+    literals.push({ ranked, row, relevance: scores.get(row.rowid) ?? row.relevance });
+  }
+  literals.sort(
+    (a, b) =>
+      compareSeries(a.ranked, b.ranked) ||
+      b.row.admission - a.row.admission ||
+      a.relevance - b.relevance ||
+      a.row.rowid - b.row.rowid,
+  );
+  // A permutation has exactly one replacement for every literal slot.
+  for (const [i, { ranked }] of literals.entries()) scored[slots[i] as number] = ranked;
 }
 
 /**
@@ -2012,12 +2118,12 @@ export class BlsCatalogService {
     // names but whose series titles never contain (e.g. "inflation" → CU). Their
     // candidates get a relevance boost in the rescore below, as do rows of a
     // publication frequency the query names ("quarterly unemployment rate").
-    const fired = firedAliases(query);
+    const { fired, tokenQuery, cpiSurveys } = firedAliases(query, surveyFilter);
     const aliasSurveys = new Set(fired.flatMap((a) => a.surveys));
     const frequencies = queryFrequencies(query);
     // Each distinct token once, up to MAX_QUERY_TOKENS: a repeat adds nothing
     // to the match, and the FTS query and the rescore both cost per token.
-    const tokens = [...new Set(query.match(/[a-z0-9]+/g))].slice(0, MAX_QUERY_TOKENS);
+    const tokens = [...new Set(tokenQuery.match(/[a-z0-9]+/g))].slice(0, MAX_QUERY_TOKENS);
     const aggregates = activeAggregates(tokens);
     // Plural tokens' singulars, which a row's words also match whole (#137).
     const singulars = new Map<string, string>();
@@ -2035,6 +2141,8 @@ export class BlsCatalogService {
     // Candidate set: an exact-id lookup (guarantees the precise SeriesID is in
     // play) unioned with the FTS5 matches, deduped by series id.
     const candidates = new Map<string, CatalogSeries>();
+    const pluralRows = new Map<string, FtsCandidate>();
+    let literalMatch = '';
 
     const exact = await this.store.getByIds([input.query.trim().toUpperCase()]);
     for (const row of exact) candidates.set(row.series_id as string, toCatalog(row));
@@ -2053,8 +2161,15 @@ export class BlsCatalogService {
     // it up; unioning them in (mirroring the exact-id lookup above) restores it. The
     // `score === 0` gate below still excludes them from unrelated queries, so this
     // does not resurface them as false positives.
-    const common = await this.store.getByIds(Object.keys(COMMON_SERIES));
+    const headlines = [
+      ...(ACRONYM_HEADLINES.get(query) ?? []),
+      ...(cpiSurveys.has('CW') ? ['CWUR0000SA0', 'CWSR0000SA0'] : []),
+      ...(cpiSurveys.has('SU') ? ['SUUR0000SA0'] : []),
+    ];
+    const common = await this.store.getByIds([...Object.keys(COMMON_SERIES), ...headlines]);
     for (const row of common) candidates.set(row.series_id as string, toCatalog(row));
+    // CU's headline description says "cpi-u", so it must not answer another index's CPI token.
+    const includeCu = cpiSurveys.size === 0 || cpiSurveys.has('CU');
 
     // Set when a candidate query reached CANDIDATE_LIMIT: the full index likely
     // has more matches, so total is a lower bound.
@@ -2066,23 +2181,32 @@ export class BlsCatalogService {
     const required = tokens.filter((t) => !FUNCTION_WORDS.has(t));
     const covered = aliasWords(fired, required);
     // Areas the query names, by its whole words: "seattle" in "seattleé" names nothing.
-    const named = new Set<string>();
-    if (!areaFilter) {
+    const words = new Set<string>();
+    if (!areaFilter || (tokens.includes('jobs') && tokens.includes('county'))) {
       const tokenSet = new Set(tokens);
-      const words = new Set<string>();
       for (const [word] of query.matchAll(/[\p{L}\p{N}\p{M}]+/gu)) {
         if (tokenSet.has(word)) words.add(word);
       }
-      for (const area of namedAreas(this.areaParts, words)) named.add(area);
     }
-    const wholeQueryEnd =
-      wholeShortTerms &&
-      tokens.some(
-        (t) => t.length === 1 && query.endsWith(t) && !/[a-z0-9]/.test(query.at(-2) ?? ''),
-      );
+    const named = areaFilter ? new Set<string>() : namedAreas(this.areaParts, words);
+    const counties = jobCounties(this.areaNames, words);
+    // In a mixed query, "in" can count in "In Thousands" but never in "Information".
+    const wholeText = new Set(
+      tokens.filter(
+        (t) => (wholeShortTerms && t.length === 1) || (tokens.length > 1 && FUNCTION_WORDS.has(t)),
+      ),
+    );
+    const wholeQueryEnd = tokens.some(
+      (t) =>
+        wholeText.has(t) && query.endsWith(t) && !/[a-z0-9]/.test(query.at(-t.length - 1) ?? ''),
+    );
     const areaMatchable = !areaFilter || areaCanMatch(areaFilter, resolvedArea);
     if (tokens.length > 0 && areaMatchable) {
-      const term = (t: string) => `"${t}"${wholeShortTerms && t.length === 1 ? '' : '*'}`;
+      const term = (t: string) => {
+        if (!wholeText.has(t)) return `"${t}"*`;
+        if (wholeShortTerms && t.length === 1) return `"${t}"`;
+        return `("${t}" OR series_id:"${t}"*)`;
+      };
       /**
        * A candidate matches any token, or a token's singular as a whole term.
        * Admission as an all-words row takes the literal token: rows matching
@@ -2092,10 +2216,18 @@ export class BlsCatalogService {
         const singular = singulars.get(t);
         return singular === undefined ? [term(t)] : [term(t), `"${singular}"`];
       });
+      if (singulars.size) literalMatch = tokens.map(term).join(' OR ');
       const every = (words: readonly string[]) => words.map(term).join(' AND ');
       // The rows that match every word, by the surveys an alias excuses from some of them.
       const allWords: AllWordsMatch[] = [];
       if (required.length > 0) {
+        if (counties.size) {
+          allWords.push({
+            surveys: ['LA'],
+            counties,
+            match: every(required.filter((t) => t !== 'jobs')),
+          });
+        }
         const bySurveys = new Map<string, string[]>();
         for (const [survey, words] of covered) {
           const key = every(required.filter((t) => !words.has(t)));
@@ -2114,7 +2246,12 @@ export class BlsCatalogService {
         aggregates,
       );
       capped = rows.length >= CANDIDATE_LIMIT;
-      for (const row of rows) candidates.set(row.series_id as string, toCatalog(row));
+      for (const row of rows) {
+        const series = toCatalog(row);
+        // Core and headline rows keep their earlier slots even if FTS also found them.
+        if (literalMatch && !candidates.has(series.seriesId)) pluralRows.set(series.seriesId, row);
+        candidates.set(series.seriesId, series);
+      }
     }
 
     // An alias names its surveys by words their titles lack, so under an area
@@ -2138,6 +2275,7 @@ export class BlsCatalogService {
 
     // Score each candidate. Exact series ID match = highest priority.
     const scored: RankedSeries[] = [];
+    const bothForms: number[] = [];
     for (const s of candidates.values()) {
       if (surveyFilter && s.surveyAbbr.toUpperCase() !== surveyFilter) continue;
       if (typeof seasonFilter === 'boolean' && s.seasonal !== seasonFilter) continue;
@@ -2156,8 +2294,8 @@ export class BlsCatalogService {
         continue;
       }
       const survey = s.surveyAbbr.toUpperCase();
-      const commonText = COMMON_SERIES[s.seriesId];
-      const isCommon = commonText !== undefined;
+      const commonText = survey === 'CU' && !includeCu ? undefined : COMMON_SERIES[s.seriesId];
+      const isCommon = commonText !== undefined || headlines.includes(s.seriesId);
       const isCore = coreMeasures.some(
         (m) => m.survey === survey && s.itemName !== undefined && m.items.includes(s.itemName),
       );
@@ -2206,6 +2344,12 @@ export class BlsCatalogService {
        * are its `words` rank key. A core measure matches `core` itself.
        */
       const aliasCovered = covered.get(survey);
+      const countyEmployment =
+        s.areaName !== undefined &&
+        counties.has(s.areaName) &&
+        survey === 'LA' &&
+        s.seriesId.slice(3, 5) === 'CN' &&
+        s.seriesId.endsWith('05');
       const idLower = s.seriesId.toLowerCase();
       const shortTerms = wholeShortTerms
         ? {
@@ -2218,20 +2362,32 @@ export class BlsCatalogService {
         : undefined;
       let matched = 0;
       let missing = 0;
+      let literalPlural = false;
+      let usedSingular = false;
+      let alsoSingular = false;
       for (const t of tokens) {
         const whole = t.length === 1 ? shortTerms : undefined;
-        let inTitle = whole ? whole.title.has(t) : startsWord(titleLower, t);
-        let inArea = whole ? whole.area.has(t) : startsWord(areaLower, t);
-        let inItem = whole ? whole.item.has(t) : startsWord(itemLower, t);
+        const wholeEnd = wholeText.has(t);
+        let inTitle = whole ? whole.title.has(t) : startsWord(titleLower, t, wholeEnd);
+        let inArea = whole ? whole.area.has(t) : startsWord(areaLower, t, wholeEnd);
+        let inItem = whole ? whole.item.has(t) : startsWord(itemLower, t, wholeEnd);
         let inCommon = whole
           ? whole.common?.has(t) === true
-          : commonText !== undefined && startsWord(commonText, t);
+          : commonText !== undefined && startsWord(commonText, t, wholeEnd);
         const singular = singulars.get(t);
         if (singular !== undefined && !(inTitle || inArea || inItem || inCommon)) {
           inTitle = startsWord(titleLower, singular, true);
           inArea = startsWord(areaLower, singular, true);
           inItem = startsWord(itemLower, singular, true);
           inCommon = commonText !== undefined && startsWord(commonText, singular, true);
+          usedSingular ||= inTitle || inArea || inItem || inCommon;
+        } else if (singular !== undefined) {
+          literalPlural = true;
+          alsoSingular ||=
+            startsWord(titleLower, singular, true) ||
+            startsWord(areaLower, singular, true) ||
+            startsWord(itemLower, singular, true) ||
+            startsWord(idLower, singular, true);
         }
         const inId = whole ? whole.id.has(t) : idLower.includes(t);
         /**
@@ -2246,7 +2402,11 @@ export class BlsCatalogService {
         if (inId) score += 3 * weight;
         if (inTitle || inArea || inItem || inId || inCommon || (isCore && t === 'core')) {
           matched++;
-        } else if (!FUNCTION_WORDS.has(t) && !aliasCovered?.has(t)) {
+        } else if (
+          !FUNCTION_WORDS.has(t) &&
+          !aliasCovered?.has(t) &&
+          !(countyEmployment && t === 'jobs')
+        ) {
           missing++;
         }
       }
@@ -2283,27 +2443,19 @@ export class BlsCatalogService {
       const national = areaFilter ? 0 : Number(!s.areaName || NATIONAL_AREAS.has(s.areaName));
       const aggregate = Number(isAggregate(aggregates, survey, s.seriesId));
       scored.push({ s, exact: 0, words, place, score, current, national, aggregate });
+      if (literalMatch) {
+        if (!literalPlural || usedSingular) pluralRows.delete(s.seriesId);
+        else if (alsoSingular) {
+          const row = pluralRows.get(s.seriesId);
+          if (row) bothForms.push(row.rowid);
+        }
+      }
     }
 
-    /**
-     * Exact IDs lead, then rows by how many required query words they match,
-     * so rows matching every word lead — the place rows the query names first
-     * among them — and a headline its alias lifts never outranks a row
-     * matching more of the words; then score. At equal score, current rows
-     * lead the rest, then national rows lead unless area is explicit, then a
-     * survey's aggregate leads its breakdowns; remaining ties keep candidate
-     * order.
-     */
-    scored.sort(
-      (a, b) =>
-        b.exact - a.exact ||
-        b.words - a.words ||
-        b.place - a.place ||
-        b.score - a.score ||
-        b.current - a.current ||
-        b.national - a.national ||
-        b.aggregate - a.aggregate,
-    );
+    scored.sort(compareSeries);
+    if (bothForms.length && pluralRows.size > 1) {
+      resolvePluralTies(await this.store.raw(), scored, pluralRows, literalMatch, bothForms);
+    }
     const total = scored.length;
     const offset = input.offset ?? 0;
     const series = scored.slice(offset, offset + input.limit).map((x) => x.s);
@@ -2365,7 +2517,7 @@ export class BlsCatalogService {
     allWords: readonly AllWordsMatch[],
     named: readonly string[],
     aggregates: Aggregates,
-  ): Promise<MirrorRow[]> {
+  ): Promise<FtsCandidate[]> {
     const allWordsParams: SqlValue[] = [];
     const condition = ({ match }: AllWordsMatch) => {
       if (!match) return '1';
@@ -2378,7 +2530,11 @@ export class BlsCatalogService {
       const branches = allWords.flatMap((m) => {
         if (!m.surveys) return [];
         allWordsParams.push(...m.surveys);
-        return `WHEN ${CATALOG_TABLE}.survey_abbr IN (${m.surveys.map(() => '?').join(',')}) THEN ${condition(m)}`;
+        if (m.counties) allWordsParams.push(JSON.stringify([...m.counties]));
+        const county = m.counties
+          ? ` AND ${CATALOG_TABLE}.series_id GLOB 'LA?CN*05' AND ${CATALOG_TABLE}.area_name IN (SELECT value FROM json_each(?))`
+          : '';
+        return `WHEN ${CATALOG_TABLE}.survey_abbr IN (${m.surveys.map(() => '?').join(',')})${county} THEN ${condition(m)}`;
       });
       const otherwise = condition(fallback);
       allWordsSql =
@@ -2415,21 +2571,21 @@ export class BlsCatalogService {
       ? aggregated.sql
       : `CASE WHEN ${NATIONAL_SQL} THEN ${aggregated.sql} ELSE 0 END`;
     return db
-      .prepare<MirrorRow>(
-        `SELECT * FROM (
-           SELECT ${CATALOG_TABLE}.*, ${allWordsSql} AS all_words, bm25(${CATALOG_FTS}) AS relevance
+      .prepare<FtsCandidate>(
+        `SELECT *, CASE WHEN all_words THEN 1 + ${place}(${aggregate}) ELSE 0 END AS admission FROM (
+           SELECT ${CATALOG_TABLE}.rowid, ${CATALOG_TABLE}.*, ${allWordsSql} AS all_words, bm25(${CATALOG_FTS}) AS relevance
            FROM ${CATALOG_TABLE}
            JOIN ${CATALOG_FTS} ON ${CATALOG_TABLE}.rowid = ${CATALOG_FTS}.rowid
            WHERE ${where.join(' AND ')}
          )
-         ORDER BY CASE WHEN all_words THEN 1 + ${place}(${aggregate}) ELSE 0 END DESC, relevance ASC LIMIT ?`,
+         ORDER BY admission DESC, relevance ASC LIMIT ?`,
       )
       .all(
-        ...allWordsParams,
-        ...params,
         ...named,
         ...national,
         ...aggregated.params,
+        ...allWordsParams,
+        ...params,
         CANDIDATE_LIMIT,
       );
   }
