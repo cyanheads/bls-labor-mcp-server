@@ -4,7 +4,7 @@ description: Resolve BLS SeriesIDs and compare published US labor and price obse
 license: Apache-2.0
 metadata:
   author: "cyanheads"
-  version: "1.1"
+  version: "1.2"
 ---
 
 ## Scope
@@ -19,7 +19,8 @@ For a survey outside the offline index, obtain its SeriesID from an authoritativ
 
 ## Gates
 
-- Before selecting a search hit, check its subject, geography, seasonal adjustment, and publication frequency. A title can appear at several frequencies. The `area` search is not a geocoder: pass a state as `TX` or `48`, a metro area as its CBSA (`42660`), a county as its 5-digit FIPS (`53033`), a city as state plus place FIPS (`5363000`), and a CPI area as 4 digits (`0100`). Place names are substring matches; a miss names the closest indexed area names, and a code naming no indexed area says so. Confirm the returned area rather than trusting the filter alone.
+- Before selecting a search hit, check its subject, geography, seasonal adjustment, and publication frequency. A title can appear at several frequencies. The `area` search is not a geocoder: pass a state as `TX` or `48`, a metro area as its CBSA (`42660`), a county as its 5-digit FIPS (`53033`), a city as state plus place FIPS (`5363000`), and a CPI area as 4 digits (`0100`). Place names are substring matches; a miss may suggest nearby spellings, and a code naming no indexed area says so. Confirm the returned area rather than trusting the filter alone.
+- For a county jobs query, check for namesakes and set the state or county FIPS in `area`. LAUS Employment (LA) counts employed residents. For payroll jobs by workplace, use CE for the US or SM for a state or metro area.
 - Before concluding that BLS lacks a series, check whether its survey is indexed, follow available search pages, and inspect capped-result notices. Narrow a capped search instead of treating its count as exhaustive. A catalog snapshot can miss new series; its first and last years do not prove continuous coverage or discontinuation.
 - Before comparing observations, establish compatible geography, units, frequency, and seasonal treatment from the returned metadata and series meaning. A CPI index level is not a percent inflation rate; a change already encoded in a series is not its underlying level. If units remain unknown, resolve them from BLS before labeling or combining the values.
 - Before calculating, check availability and footnotes. The raw `-` value is missing, never zero. Keep missing periods visible when computing changes or rolling windows; twelve rows are not necessarily twelve consecutive months.
