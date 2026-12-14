@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.8.2](changelog/0.8.x/0.8.2.md) — 2026-12-14
+
+Series search now finds current compensation totals, honors CPI designations and ranks named counties ahead of prefix-only metro matches.
+
 ## [0.8.1](changelog/0.8.x/0.8.1.md) — 2026-12-13
 
 bls_search_series names the closest indexed areas when an area matches nothing, keeps concept-alias rows inside survey and area filters, matches plural query words to singular titles, and ranks SM aggregates; truncated BLS downloads hold the mirror checkpoint; opt-in usage reports.
